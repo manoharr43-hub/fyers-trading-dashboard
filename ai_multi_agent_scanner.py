@@ -15,6 +15,7 @@ Yahoo Finance batch edition — advanced movement + false-breakout audit + Live 
 - Optional Yahoo headline context for the strongest technical shortlist.
 - Live Dashboard: one-minute display refresh, immutable signal events, and 1/5/10/15/30-minute Yahoo price snapshots.
 - Additive Pine-compatible 15M liquidity pivots/sweeps with separate pivot, confirmation, and sweep timestamps.
+- Pine-confirmed 15M pivot levels also drive near-level watch, completed-5M touch capture, and the independent 1M touch monitor.
 - Compatible entry point: show_ai_multi_agent_scanner(client=None)
 
 requirements.txt:
@@ -4464,14 +4465,18 @@ def _extra_formulas(frame_5m, row=None):
         else:
             vclass = "NORMAL"
 
-        # 10) Liquidity distance (15M levels vs latest 5M close)
-        buy = _safe_num(row.get("15M Buy-side Liquidity"), np.nan)
-        sell = _safe_num(row.get("15M Sell-side Liquidity"), np.nan)
-        buy_dist = (buy - price) / price * 100 if np.isfinite(buy) else np.nan
-        sell_dist = (price - sell) / price * 100 if np.isfinite(sell) else np.nan
-        if str(row.get("15M Upside Sweep", "NO")).upper() == "YES":
+        # 10) Liquidity distance (Pine-confirmed 15M pivots first; legacy fallback)
+        buy = _safe_num(row.get("Pine 15M Buy-side Liquidity"), np.nan)
+        sell = _safe_num(row.get("Pine 15M Sell-side Liquidity"), np.nan)
+        if not np.isfinite(buy):
+            buy = _safe_num(row.get("15M Buy-side Liquidity"), np.nan)
+        if not np.isfinite(sell):
+            sell = _safe_num(row.get("15M Sell-side Liquidity"), np.nan)
+        buy_dist = (buy - price) / price * 100 if np.isfinite(buy) and price > 0 else np.nan
+        sell_dist = (price - sell) / price * 100 if np.isfinite(sell) and price > 0 else np.nan
+        if str(row.get("Pine 15M Buy-side Swept", "NO")).upper() == "YES" or str(row.get("15M Upside Sweep", "NO")).upper() == "YES":
             liq_state = "SWEEP UP"
-        elif str(row.get("15M Downside Sweep", "NO")).upper() == "YES":
+        elif str(row.get("Pine 15M Sell-side Swept", "NO")).upper() == "YES" or str(row.get("15M Downside Sweep", "NO")).upper() == "YES":
             liq_state = "SWEEP DOWN"
         elif np.isfinite(buy_dist) and 0 <= buy_dist <= LIQ_NEAR_PCT:
             liq_state = "NEAR BUY-SIDE LIQUIDITY"
@@ -4710,10 +4715,18 @@ def _capture_big_move_events(result, reference_time=None):
                           row.get("15M RVOL"), row.get("Breakout Reason")))
 
         for status, direction, score, source, hi, lo, rvol, reason in cands:
+            # 20M PRE-MOVE is built from completed 1M candles; other movement
+            # candidates use the completed 5M trigger candle. Keep this distinct
+            # from first_seen_ist (when the scanner noticed the event).
+            source_candle_time = (
+                row.get("1M Candle Close (IST)")
+                if source == "20M PRE-MOVE" else close_text
+            )
+            source_candle_time = source_candle_time or close_text
             rows.append((f"{symbol}|{source}|{status}|{today}", symbol, status, direction, float(score),
                          price if price > 0 else None, _safe_num(hi, np.nan), _safe_num(lo, np.nan),
                          _safe_num(rvol, np.nan), source, str(reason or "")[:300],
-                         now_text, now_text, str(close_text or "")))
+                         now_text, now_text, str(source_candle_time or "")))
     if not rows:
         return 0
     clean = [tuple(None if (isinstance(x, float) and not math.isfinite(x)) else x for x in r) for r in rows]
@@ -4742,16 +4755,20 @@ def _capture_liquidity_watch(result, reference_time=None):
         if not symbol or not _candle_is_recent(row.get("5M Candle Close (IST)"), 30, now=reference_time):
             continue
         price = _safe_num(row.get("Last Price"), 0.0)
-        buy = _safe_num(row.get("15M Buy-side Liquidity"), np.nan)
-        sell = _safe_num(row.get("15M Sell-side Liquidity"), np.nan)
+        # Use the Pine-compatible latest confirmed 15M pivot as the primary
+        # liquidity reference. Fall back to legacy levels only when unavailable.
+        buy = _safe_num(row.get("Pine 15M Buy-side Liquidity"), np.nan)
+        sell = _safe_num(row.get("Pine 15M Sell-side Liquidity"), np.nan)
+        if not np.isfinite(buy):
+            buy = _safe_num(row.get("15M Buy-side Liquidity"), np.nan)
+        if not np.isfinite(sell):
+            sell = _safe_num(row.get("15M Sell-side Liquidity"), np.nan)
         if price <= 0:
             continue
-        buy_d = _safe_num(row.get("Liq Buy Dist %"), np.nan)
-        sell_d = _safe_num(row.get("Liq Sell Dist %"), np.nan)
-        if not np.isfinite(buy_d) and np.isfinite(buy):
-            buy_d = (buy - price) / price * 100
-        if not np.isfinite(sell_d) and np.isfinite(sell):
-            sell_d = (price - sell) / price * 100
+        # Recompute distances from the selected levels. Do not reuse legacy
+        # distance columns when the Pine pivot is the selected reference.
+        buy_d = (buy - price) / price * 100 if np.isfinite(buy) else np.nan
+        sell_d = (price - sell) / price * 100 if np.isfinite(sell) else np.nan
         state = bias = sweep_tf = sweep_time = None
         for tf in ("5M", "15M", "1H"):          # freshest confirmed sweep wins
             for flag, tcol, st_name, st_bias in (
@@ -4764,6 +4781,16 @@ def _capture_liquidity_watch(result, reference_time=None):
                     new = _as_ist_timestamp(row.get(tcol))
                     if new is not None and (cur is None or new > cur):
                         state, bias, sweep_tf, sweep_time = st_name, st_bias, tf, new.isoformat(timespec="seconds")
+        # Include the Pine-matched 15M sweep ledger in the same freshness comparison.
+        for flag, tcol, st_name, st_bias in (
+            ("Pine 15M Buy-side Swept", "Pine 15M Buy-side Sweep Time (IST)", "SWEEP UP", "SELL"),
+            ("Pine 15M Sell-side Swept", "Pine 15M Sell-side Sweep Time (IST)", "SWEEP DOWN", "BUY"),
+        ):
+            if str(row.get(flag, "NO")).upper() == "YES" and _candle_is_recent(row.get(tcol), 60, now=reference_time):
+                cur = _as_ist_timestamp(sweep_time) if sweep_time else None
+                new = _as_ist_timestamp(row.get(tcol))
+                if new is not None and (cur is None or new > cur):
+                    state, bias, sweep_tf, sweep_time = st_name, st_bias, "15M PINE", new.isoformat(timespec="seconds")
         if state is None:
             buy_near = np.isfinite(buy_d) and 0 <= buy_d <= LIQ_NEAR_PCT
             sell_near = np.isfinite(sell_d) and 0 <= sell_d <= LIQ_NEAR_PCT
@@ -4816,11 +4843,15 @@ def _capture_liquidity_touch_events(result, reference_time=None):
         rvol = _safe_num(row.get("5M RVOL"), 0.0)
         if not (np.isfinite(high) and np.isfinite(low) and high >= low and close > 0):
             continue
+        pine_buy = _safe_num(row.get("Pine 15M Buy-side Liquidity"), np.nan)
+        pine_sell = _safe_num(row.get("Pine 15M Sell-side Liquidity"), np.nan)
+        legacy_buy = _safe_num(row.get("15M Buy-side Liquidity"), np.nan)
+        legacy_sell = _safe_num(row.get("15M Sell-side Liquidity"), np.nan)
+        buy_level = pine_buy if np.isfinite(pine_buy) else legacy_buy
+        sell_level = pine_sell if np.isfinite(pine_sell) else legacy_sell
         candidates = (
-            ("BUY-SIDE", _safe_num(row.get("15M Buy-side Liquidity"), np.nan),
-             high, "BUY-SIDE LIQUIDITY TOUCH"),
-            ("SELL-SIDE", _safe_num(row.get("15M Sell-side Liquidity"), np.nan),
-             low, "SELL-SIDE LIQUIDITY TOUCH"),
+            ("BUY-SIDE", buy_level, high, "BUY-SIDE LIQUIDITY TOUCH"),
+            ("SELL-SIDE", sell_level, low, "SELL-SIDE LIQUIDITY TOUCH"),
         )
         for side, level, extreme, label in candidates:
             if not np.isfinite(level) or level <= 0:
@@ -4846,7 +4877,7 @@ def _capture_liquidity_touch_events(result, reference_time=None):
 
 
 def _refresh_live_liquidity_touches(max_symbols=100):
-    """Poll Yahoo 1M OHLCV for the nearest saved liquidity levels, independently of full scan.
+    """Poll Yahoo 1M OHLCV for nearest saved Pine-first 15M liquidity levels, independently of full scan.
 
     This is a minute-bar touch monitor, not a tick feed. It intentionally limits the
     request universe to the nearest levels to reduce Yahoo throttling.
@@ -5108,16 +5139,16 @@ def _render_live_stock_boards():
             })
 
     big = _load_today_table("""SELECT symbol,status,direction,score,price,rvol,source,
-        first_seen_ist,last_seen_ist,reason FROM big_move_events
+        first_seen_ist,last_seen_ist,candle_time_ist,reason FROM big_move_events
         WHERE substr(first_seen_ist,1,10)=? ORDER BY first_seen_ist DESC LIMIT 3000""", (today,))
     if not big.empty:
         for _, r in big.iterrows():
             frames.append({
-                "Time (IST)": r.get("first_seen_ist"), "Stock": r.get("symbol"),
+                "Time (IST)": r.get("candle_time_ist") or r.get("first_seen_ist"), "Stock": r.get("symbol"),
                 "Signal": "BIG MOVEMENT — " + str(r.get("status") or ""),
                 "Direction / Bias": r.get("direction"), "Timeframe": str(r.get("source") or ""),
                 "LTP / Level": r.get("price"), "Score / RVOL": r.get("score"),
-                "Details": str(r.get("reason") or "")[:240]
+                "Details": ("Scanner detected: " + str(r.get("first_seen_ist") or "—") + " | " + str(r.get("reason") or ""))[:300]
             })
 
     # Near-liquidity states are stored separately from confirmed sweeps.
@@ -5255,7 +5286,7 @@ def _render_live_stock_boards():
     st.markdown("#### 🚀 BIG BUY / BIG SELL WATCH + BREAKOUT WATCH")
     big_watch = _load_today_table(
         """SELECT symbol,status,direction,score,price,range_high,range_low,rvol,source,
-                  first_seen_ist,last_seen_ist,reason
+                  first_seen_ist,last_seen_ist,candle_time_ist,reason
            FROM big_move_events WHERE substr(first_seen_ist,1,10)=?
            ORDER BY score DESC,last_seen_ist DESC LIMIT 2000""",
         (today,),
@@ -5264,7 +5295,8 @@ def _render_live_stock_boards():
         st.info("ఇంకా తాజా BIG BUY/SELL WATCH లేదా BREAKOUT WATCH events లేవు. Scan పూర్తయ్యాక మళ్లీ చూడండి.")
     else:
         big_watch = big_watch.copy()
-        big_watch["Signal Time (IST)"] = _hhmmss(big_watch["first_seen_ist"])
+        big_watch["Signal Time (IST)"] = _hhmmss(big_watch["candle_time_ist"])
+        big_watch["Scanner Detected (IST)"] = _hhmmss(big_watch["first_seen_ist"])
         big_watch["Last Seen (IST)"] = _hhmmss(big_watch["last_seen_ist"])
         big_watch = big_watch.rename(columns={
             "symbol": "Stock", "status": "Watch / Breakout Status",
@@ -5274,9 +5306,9 @@ def _render_live_stock_boards():
         })
         big_cols = ["Stock", "Watch / Breakout Status", "Direction", "Score", "LTP",
                     "Range High", "Range Low", "RVOL", "Source", "Signal Time (IST)",
-                    "Last Seen (IST)", "Reason"]
+                    "Scanner Detected (IST)", "Last Seen (IST)", "Reason"]
         st.dataframe(big_watch[big_cols].head(300), hide_index=True, **_stretch())
-        st.caption("WATCH = early setup only; BREAKOUT CONFIRMED / BUY CONFIRMED / SELL CONFIRMED remain separate states. Score is a screening score, not a probability.")
+        st.caption("Signal Time = completed source candle close (IST); Scanner Detected = when this scanner first saved the event (IST). 20M PRE-MOVE uses its completed 1M candle timestamp; 5M/advanced PRE-BIG uses the completed 5M candle timestamp. WATCH is an early setup, not a confirmed trade. Score is a screening score, not a probability.")
 
     # Standalone liquidity board: show both nearby levels and confirmed sweep bias.
     st.markdown("#### 💧 LIVE BUY-SIDE / SELL-SIDE LIQUIDITY WATCH")
