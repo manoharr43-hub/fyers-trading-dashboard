@@ -3212,6 +3212,50 @@ def _make_result_row(symbol, yahoo_symbol, payload):
     row["15M Agent Reasons"] = " | ".join(
         f"{n}: {analyses['15M']['agents'][n]['reason']}" for n in AGENT_NAMES
     )
+
+    # ==============================================================
+    # STRICT FINAL ENTRY GATE — 1H LIQUIDITY + NEXT COMPLETED 5M BAR
+    # PRE-BIG, AI, breakout, AMD and other agents remain informational.
+    # They cannot independently create a final BUY/SELL.
+    # ==============================================================
+    liq_signal = str(row.get("1H→5M Signal", "WAIT") or "WAIT").strip().upper()
+    liq_confirmation = str(
+        row.get("1H→5M Confirmation", "NOT CONFIRMED") or "NOT CONFIRMED"
+    ).strip().upper()
+    data_quality_ok = str(row.get("Data Quality", "FAIL") or "FAIL").strip().upper() == "PASS"
+
+    if data_quality_ok and liq_confirmation == "CONFIRMED" and liq_signal in ("BUY", "SELL"):
+        # Use the completed confirmation candle close as the entry reference.
+        confirmed_close = _safe_num(row.get("1H→5M Confirm Close"), np.nan)
+        atr_for_risk = _safe_num(row.get("15M ATR"), np.nan)
+        if np.isfinite(confirmed_close) and confirmed_close > 0:
+            row["Final Signal"] = liq_signal
+            row["Entry Price"] = round(float(confirmed_close), 2)
+            if np.isfinite(atr_for_risk) and atr_for_risk > 0:
+                risk_distance = 1.5 * atr_for_risk
+                if liq_signal == "BUY":
+                    row["Stop Loss"] = round(float(confirmed_close) - risk_distance, 2)
+                    row["Target Price"] = round(float(confirmed_close) + (1.5 * risk_distance), 2)
+                else:
+                    row["Stop Loss"] = round(float(confirmed_close) + risk_distance, 2)
+                    row["Target Price"] = round(float(confirmed_close) - (1.5 * risk_distance), 2)
+            else:
+                row["Stop Loss"] = None
+                row["Target Price"] = None
+            row["Action Signal"] = f"{liq_signal} — 1H LIQUIDITY + COMPLETED 5M CONFIRMED"
+        else:
+            row["Final Signal"] = "WAIT"
+            row["Action Signal"] = "WAIT — CONFIRMATION PRICE UNAVAILABLE"
+            row["Entry Price"] = None
+            row["Stop Loss"] = None
+            row["Target Price"] = None
+    else:
+        row["Final Signal"] = "WAIT"
+        row["Action Signal"] = "WAIT — 1H LIQUIDITY SWEEP + NEXT COMPLETED 5M CONFIRMATION REQUIRED"
+        row["Entry Price"] = None
+        row["Stop Loss"] = None
+        row["Target Price"] = None
+
     return row
 
 
