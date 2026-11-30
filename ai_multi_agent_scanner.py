@@ -480,72 +480,6 @@ def _drop_recent_duplicate_events(conn, rows, minutes=60):
     return kept
 
 
-def _capture_signal_events(result, reference_time=None):
-    """Persist BUY/SELL/PRE-BIG/confirmed breakout signals with fixed 1:1.5 outcome levels."""
-    if not isinstance(result, pd.DataFrame) or result.empty:
-        return 0
-    now_text = datetime.now(IST).isoformat(timespec="seconds")
-    rows = []
-    actionable = {"BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL"}
-    for _, row in result.iterrows():
-        if str(row.get("Data Quality", "PASS")).strip().upper() != "PASS":
-            continue
-        symbol = str(row.get("Symbol", "")).strip()
-        if not symbol:
-            continue
-        final_signal = str(row.get("Final Signal", "WAIT") or "WAIT").strip().upper()
-        breakout = str(row.get("Breakout Signal", "WAIT") or "WAIT").strip().upper()
-        advanced = str(row.get("Advanced Big Move", "") or "").strip().upper()
-        signal_type, direction = None, None
-        if advanced in ("BREAKOUT DETECTED", "BREAKDOWN DETECTED", "RETEST WAITING",
-                        "RETEST HELD — 15M WAIT", "RETEST REJECTED — 15M WAIT",
-                        "FALSE BREAKOUT RISK"):
-            continue
-        if breakout in ("BREAKOUT", "BREAKDOWN") and advanced not in ("BUY CONFIRMED", "SELL CONFIRMED"):
-            continue
-        if final_signal in actionable:
-            direction = "UP" if "BUY" in final_signal else "DOWN"
-            if breakout in ("BREAKOUT", "BREAKDOWN"):
-                signal_type = f"{final_signal} / CONFIRMED {breakout}"
-            elif advanced in ("BUY CONFIRMED", "SELL CONFIRMED"):
-                signal_type = advanced
-            else:
-                signal_type = final_signal
-        elif breakout in ("BREAKOUT", "BREAKDOWN"):
-            signal_type = f"CONFIRMED {breakout}"
-            direction = "UP" if breakout == "BREAKOUT" else "DOWN"
-        elif advanced in ("BUY CONFIRMED", "SELL CONFIRMED"):
-            signal_type = advanced
-            direction = "UP" if advanced == "BUY CONFIRMED" else "DOWN"
-        if not signal_type:
-            continue
-        candle_time = _as_ist_timestamp(row.get("Signal Time (IST)"))
-        if candle_time is None or not _is_fresh_signal_time(candle_time, now=reference_time):
-            continue
-        price = _safe_num(row.get("Entry Price"), 0.0)
-        if price <= 0:
-            price = _safe_num(row.get("Last Price"), 0.0)
-        if price <= 0:
-            continue
-        stop, target = _risk_levels_for_event(row, direction, price)
-        yahoo_symbol = str(row.get("Yahoo Symbol", "") or "").strip()
-        candle_time_text = candle_time.isoformat(timespec="seconds")
-        event_key = f"{symbol}|{signal_type}|{candle_time_text}"
-        rows.append((event_key, symbol, yahoo_symbol, signal_type, direction, float(price),
-                     candle_time_text, now_text, now_text, stop, target))
-    if not rows:
-        return 0
-    with _memory_connect() as conn:
-        rows = _drop_recent_duplicate_events(conn, rows)
-        if not rows:
-            return 0
-        before = conn.total_changes
-        conn.executemany("""INSERT OR IGNORE INTO signal_events
-            (event_key,symbol,yahoo_symbol,signal_type,direction,signal_price,
-             signal_time_ist,created_at_ist,current_price_time_ist,stop_price,target_price,
-             risk_reward,data_status,status,outcome)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,1.5,'WAITING','ACTIVE','PENDING')""", rows)
-        return conn.total_changes - before
 
 
 def _capture_liquidity_sweep_events(result, reference_time=None):
@@ -648,42 +582,6 @@ def _capture_liquidity_sweep_events(result, reference_time=None):
         return conn.total_changes - before
 
 
-def _capture_volume_expansion_events(result, threshold=2.0, reference_time=None):
-    """Persist completed-candle volume expansion events at >=2x prior 20-bar average."""
-    if not isinstance(result, pd.DataFrame) or result.empty:
-        return 0
-    now_text = datetime.now(IST).isoformat(timespec="seconds")
-    rows = []
-    for _, row in result.iterrows():
-        if str(row.get("Data Quality", "PASS")).strip().upper() != "PASS":
-            continue
-        symbol = str(row.get("Symbol", "") or "").strip()
-        if not symbol:
-            continue
-        for tf in TIMEFRAMES:
-            rvol = _safe_num(row.get(f"{tf} RVOL"), 0.0)
-            direction = str(row.get(f"{tf} Candle Direction", "WAIT")).upper()
-            volume = _safe_num(row.get(f"{tf} Candle Volume"), 0.0)
-            average = _safe_num(row.get(f"{tf} Average Volume 20"), 0.0)
-            price = _safe_num(row.get("Last Price"), 0.0)
-            # Use the actual completed candle close time for this timeframe.
-            stamp = _as_ist_timestamp(row.get(f"{tf} Candle Close (IST)"))
-            if stamp is None:
-                stamp = _as_ist_timestamp(row.get("Signal Time (IST)"))
-            if rvol < threshold or direction not in ("BUY", "SELL") or volume <= 0 or average <= 0 or stamp is None:
-                continue
-            stamp_text = stamp.isoformat(timespec="seconds")
-            event_key = f"{symbol}|{tf}|{direction}|{stamp_text}"
-            rows.append((event_key, symbol, tf, direction, volume, average, rvol,
-                         price if price > 0 else None, stamp_text, now_text))
-    if not rows:
-        return 0
-    with _memory_connect() as conn:
-        before = conn.total_changes
-        conn.executemany("""INSERT OR IGNORE INTO volume_expansion_events
-            (event_key,symbol,timeframe,direction,candle_volume,average_volume,rvol,last_price,signal_time_ist,captured_at_ist)
-            VALUES (?,?,?,?,?,?,?,?,?,?)""", rows)
-        return conn.total_changes - before
 
 
 def _load_volume_expansion_events(limit=500):
@@ -882,7 +780,7 @@ def _refresh_live_signal_prices():
 
 def _render_live_volume_expansion_panel():
     """Display completed 5M/15M/1H candles with volume >= 2x prior 20-bar average."""
-    st.markdown("#### 🔊 LIVE HIGH VOLUME STOCKS — RVOL ≥ 1.5x")
+    st.markdown("#### 🔊 LIVE HIGH VOLUME STOCKS — RVOL ≥ 2.0x")
     vol = _load_volume_expansion_events()
     if vol.empty:
         st.info("2x లేదా అంతకంటే ఎక్కువ Relative Volume ఉన్న completed-candle signals ఇంకా save కాలేదు. Fresh scan run చేయండి.")
@@ -895,7 +793,7 @@ def _render_live_volume_expansion_panel():
     vol["Volume Signal"] = np.where(vol["Candle Direction"].eq("BUY"), "BUY VOLUME WATCH", "SELL VOLUME WATCH")
     cols = ["Stock", "Timeframe", "LTP", "Candle Direction", "Candle Volume", "Average Volume (20)", "RVOL", "Volume Signal", "Signal Time (IST)"]
     st.dataframe(vol[cols].head(150), hide_index=True, **_stretch())
-    st.caption("Threshold: completed candle volume ≥ 1.5 × average of the previous 20 completed candles. RVOL 1.5–1.99x = rising-volume watch; 2–2.99x = strong; ≥3x = extreme. Candle-body direction is a watch only, not proof of executed buying/selling.")
+    st.caption("Alert threshold: completed candle volume ≥ 2.0 × average of the previous 20 completed candles. RVOL 2.0–2.99x = strong; ≥3x = extreme. Candle-body direction is a watch only, not proof of executed buying/selling.")
 
 
 def _render_live_dashboard_body():
@@ -1100,7 +998,7 @@ def _normalise_symbols(values):
     if values is None:
         return []
     if isinstance(values, pd.DataFrame):
-        for col in ("symbol", "Symbol", "fyers_symbol", "tradingsymbol"):
+        for col in ("symbol", "Symbol", "tradingsymbol"):
             if col in values.columns:
                 values = values[col].dropna().astype(str).tolist()
                 break
@@ -1114,7 +1012,7 @@ def _normalise_symbols(values):
     for item in values:
         if isinstance(item, dict):
             item = (item.get("symbol") or item.get("Symbol")
-                    or item.get("fyers_symbol") or item.get("tradingsymbol"))
+                    or item.get("tradingsymbol"))
         if item:
             symbol = str(item).strip()
             if symbol and symbol not in seen:
@@ -4289,7 +4187,7 @@ def _load_latest_prescan_to_local_job(universe, batch_size=50, period="59d"):
 # Then apply the 4 small edits listed in the chat reply.
 # =====================================================================
 
-BIG_VOL_RVOL_MIN = 1.5        # high-volume watch threshold (x prior 20 completed candles)
+BIG_VOL_RVOL_MIN = 2.0        # alert threshold: >=2x prior 20 completed candles
 LIQ_NEAR_PCT = 0.5            # "near liquidity" = within 0.5% of the level
 BIG_MOVE_MIN_SCORE = 50       # minimum screening score to cache a big-move stock
 
@@ -4553,11 +4451,22 @@ def _capture_signal_events(result, reference_time=None):
         signal_type, direction = None, None
         if final_signal in actionable:
             direction = "UP" if "BUY" in final_signal else "DOWN"
-            # Skip only when a confirmed OPPOSITE move exists.
-            if (direction == "UP" and (breakout == "BREAKDOWN" or advanced == "SELL CONFIRMED")) or \
-               (direction == "DOWN" and (breakout == "BREAKOUT" or advanced == "BUY CONFIRMED")):
+            # Ignore an opposite breakout only when the multi-timeframe layer
+            # explicitly confirms it. A provisional range break must not cancel
+            # an otherwise valid 5M + 15M directional signal.
+            opposite_confirmed = (
+                (direction == "UP" and multi == "BREAKDOWN CONFIRMED") or
+                (direction == "DOWN" and multi == "BREAKOUT CONFIRMED") or
+                (direction == "UP" and advanced == "SELL CONFIRMED") or
+                (direction == "DOWN" and advanced == "BUY CONFIRMED")
+            )
+            if opposite_confirmed:
                 continue
-            if breakout in ("BREAKOUT", "BREAKDOWN"):
+            same_side_confirmed = (
+                (direction == "UP" and breakout == "BREAKOUT" and multi == "BREAKOUT CONFIRMED") or
+                (direction == "DOWN" and breakout == "BREAKDOWN" and multi == "BREAKDOWN CONFIRMED")
+            )
+            if same_side_confirmed:
                 signal_type = f"{final_signal} / CONFIRMED {breakout}"
             elif advanced in ("BUY CONFIRMED", "SELL CONFIRMED"):
                 signal_type = advanced
@@ -4913,9 +4822,17 @@ def _refresh_live_liquidity_touches(max_symbols=100):
                 frame = frame.sort_values("_time")
                 # Inspect a rolling 15-minute window so a delayed poll can recover missed bars.
                 now_ist = pd.Timestamp.now(tz=IST)
-                recent = frame[frame["_time"] >= now_ist - pd.Timedelta(minutes=15)]
+                recent = frame[frame["_time"] >= now_ist - pd.Timedelta(minutes=15)].copy()
+                # Yahoo timestamps 1M bars at their opening minute. Ignore the
+                # still-forming bar so a temporary intraminute wick is not logged
+                # as a completed liquidity-touch event.
+                recent = recent[(recent["_time"] + pd.Timedelta(minutes=1)) <=
+                                (now_ist - pd.Timedelta(seconds=5))]
                 if recent.empty:
                     continue
+                # If several bars touched during a delayed poll, retain the latest
+                # completed touch rather than reporting the oldest one in the window.
+                recent = recent.sort_values("_time", ascending=False)
                 checked += 1
                 item = ticker_to_row[ticker]
                 symbol = str(item.get("symbol", ticker))
@@ -4986,7 +4903,7 @@ def _render_live_liquidity_touch_monitor(refresh_result=None):
     board["Touch Price"] = pd.to_numeric(board["touch_price"], errors="coerce").round(2)
     board = board.rename(columns={"symbol":"Stock", "side":"Liquidity Side", "timeframe":"Touch TF"})
     st.dataframe(board[["Detected Time (IST)","Candle Time (IST)","Stock","Liquidity Side","Touch TF","Level","Touch Price"]].head(150), hide_index=True, **_stretch())
-    st.caption("Detected Time = app poll చేసిన సమయం; Candle Time = Yahoo 1-minute bar timestamp. Yahoo data delay వల్ల ఇది tick-exact alert కాదు. BUY-side touch అంటే bar High ≥ level; SELL-side touch అంటే bar Low ≤ level.")
+    st.caption("Detected Time = app poll చేసిన సమయం; Candle Time = Yahoo 1-minute bar timestamp. Yahoo data delay వల్ల ఇది tick-exact alert కాదు. Touch నమోదు కావాలంటే completed 1M candle rangeలో level ఉండాలి (Low ≤ Level ≤ High).")
 
 def _capture_all_dashboard_events(result, reference_time=None):
     """One call for every dashboard ledger; stale scans never create fresh live events."""
@@ -5225,7 +5142,7 @@ def _render_live_stock_boards():
         volume_board["Signal Time (IST)"] = _hhmmss(volume_board["signal_time_ist"])
         volume_board["Volume Strength"] = np.select(
             [volume_board["RVOL"] >= 3.0, volume_board["RVOL"] >= 2.0],
-            ["EXTREME ≥3x", "STRONG ≥2x"], default="RISING ≥1.5x"
+            ["EXTREME ≥3x", "STRONG ≥2x"], default="STRONG ≥2x"
         )
         volume_board = volume_board.sort_values(["RVOL", "signal_time_ist"], ascending=[False, False])
         volume_cols = ["symbol", "timeframe", "direction", "LTP", "Candle Volume",
