@@ -402,7 +402,7 @@ LIVE_YAHOO_BATCH_SIZE = 50
 _LIVE_PRICE_REFRESH_LOCK = threading.Lock()
 _LIVE_PRICE_LAST_REFRESH_MONOTONIC = 0.0
 _LIVE_LIQUIDITY_REFRESH_LOCK = threading.Lock()
-_LIVE_YF_LOCK = threading.Lock()  # independent from the full-scan download lock
+_LIVE_YF_LOCK = _YF_LOCK  # shared lock prevents concurrent yfinance downloads
 _LIVE_LIQUIDITY_LAST_REFRESH_MONOTONIC = 0.0
 
 
@@ -2901,6 +2901,25 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
         f1 = frame_1h.sort_values("Time").drop_duplicates("Time", keep="last").copy()
         if len(f5) < 21 or len(f1) < 31:
             return out
+        # The sweep and confirmation must be adjacent completed 5M candles
+        # from the same trading session. Never bridge an overnight/data gap.
+        try:
+            t_prev = pd.Timestamp(f5["Time"].iloc[-2])
+            t_cur = pd.Timestamp(f5["Time"].iloc[-1])
+            if t_prev.tzinfo is None:
+                t_prev = t_prev.tz_localize(IST)
+            else:
+                t_prev = t_prev.tz_convert(IST)
+            if t_cur.tzinfo is None:
+                t_cur = t_cur.tz_localize(IST)
+            else:
+                t_cur = t_cur.tz_convert(IST)
+            if (t_cur - t_prev) != pd.Timedelta(minutes=5) or t_cur.date() != t_prev.date():
+                out["1H→5M Reason"] = "Latest 5M candles are not consecutive within the same session; confirmation blocked"
+                return out
+        except Exception:
+            out["1H→5M Reason"] = "Could not validate consecutive 5M candle timestamps; confirmation blocked"
+            return out
         levels = _liquidity_levels_and_sweeps(f1, lookback=30, timeframe_minutes=60)
         buy_level = _safe_num(levels.get("Buy-side Liquidity"), np.nan)
         sell_level = _safe_num(levels.get("Sell-side Liquidity"), np.nan)
@@ -3094,6 +3113,221 @@ def _slow_price_volume_analysis(frame_5m, frame_15m=None):
                 "Slow Volume Reason": str(exc)[:140]}
 
 
+
+def _early_compression_agent(frame_5m, frame_15m=None, frame_1h=None, row=None):
+    """Layer 1: detect pre-move compression/volume build before a breakout."""
+    empty = {
+        "Early Compression Status": "NO DATA", "Early Compression Direction": "WAIT",
+        "Early Compression Score": 0, "Early Compression %": None,
+        "Early Compression Volume Build": None, "Early Compression Signal Time (IST)": None,
+        "Early Compression Reason": "Need at least 20 completed same-session 5M candles",
+    }
+    try:
+        req = {"Time", "Open", "High", "Low", "Close", "Volume"}
+        if not isinstance(frame_5m, pd.DataFrame) or not req.issubset(frame_5m.columns):
+            return empty
+        d = frame_5m[list(req)].copy()
+        d["Time"] = pd.to_datetime(d["Time"], errors="coerce")
+        for col in ("Open", "High", "Low", "Close", "Volume"):
+            d[col] = pd.to_numeric(d[col], errors="coerce")
+        d = d.dropna().sort_values("Time").drop_duplicates("Time", keep="last").reset_index(drop=True)
+        if d.empty:
+            return empty
+        same_day = d[d["Time"].dt.date == d["Time"].iloc[-1].date()].reset_index(drop=True)
+        if len(same_day) < 20:
+            out = dict(empty)
+            out["Early Compression Status"] = "WAIT — SESSION WARM-UP"
+            out["Early Compression Reason"] = f"Need 20 completed same-session 5M candles; have {len(same_day)}"
+            return out
+        recent = same_day.iloc[-6:]
+        base = same_day.iloc[-18:-6]
+        price = float(same_day["Close"].iloc[-1])
+        base_range = float(base["High"].max() - base["Low"].min())
+        recent_range = float(recent["High"].max() - recent["Low"].min())
+        compression_pct = (recent_range / max(base_range, 1e-9)) * 100.0
+        old_vol = float(base["Volume"].mean())
+        recent_vol = float(recent["Volume"].tail(3).mean())
+        volume_build = recent_vol / max(old_vol, 1e-9)
+        c = same_day["Close"].astype(float)
+        e9 = float(c.ewm(span=9, adjust=False).mean().iloc[-1])
+        e21 = float(c.ewm(span=21, adjust=False).mean().iloc[-1])
+        vwap = _vwap_last_session(same_day)
+        up5 = e9 > e21 and np.isfinite(vwap) and price >= vwap
+        down5 = e9 < e21 and np.isfinite(vwap) and price <= vwap
+
+        def _tf_dir(frame):
+            try:
+                if not isinstance(frame, pd.DataFrame) or "Close" not in frame or len(frame) < 20:
+                    return 0
+                cc = pd.to_numeric(frame["Close"], errors="coerce").dropna()
+                if len(cc) < 20:
+                    return 0
+                e_fast = float(cc.ewm(span=9, adjust=False).mean().iloc[-1])
+                e_slow = float(cc.ewm(span=20, adjust=False).mean().iloc[-1])
+                last = float(cc.iloc[-1])
+                return 1 if last > e_fast > e_slow else -1 if last < e_fast < e_slow else 0
+            except Exception:
+                return 0
+        d15, d1h = _tf_dir(frame_15m), _tf_dir(frame_1h)
+        # Liquidity proximity is contextual evidence, not a directional trigger by itself.
+        liq_bonus = 0
+        if isinstance(row, dict):
+            buy_level = _safe_num(row.get("1H Buy-side Liquidity"), np.nan)
+            sell_level = _safe_num(row.get("1H Sell-side Liquidity"), np.nan)
+            distances = [abs((level-price)/price)*100 for level in (buy_level, sell_level)
+                         if np.isfinite(level) and price > 0]
+            if distances and min(distances) <= LIQ_NEAR_PCT:
+                liq_bonus = 8
+        is_compressed = compression_pct <= 80.0
+        direction = "UP" if up5 and d15 >= 0 and d1h >= 0 else "DOWN" if down5 and d15 <= 0 and d1h <= 0 else "WAIT"
+        score = 0
+        score += 25 if is_compressed else 0
+        score += 20 if volume_build >= 1.20 else 12 if volume_build >= 1.10 else 0
+        score += 20 if direction in ("UP", "DOWN") else 0
+        score += 12 if (d15 == (1 if direction == "UP" else -1) and direction != "WAIT") else 0
+        score += 10 if (d1h == (1 if direction == "UP" else -1) and direction != "WAIT") else 0
+        score += liq_bonus
+        score = min(100, int(score))
+        active = is_compressed and volume_build >= 1.10 and direction in ("UP", "DOWN") and score >= 55
+        return {
+            "Early Compression Status": "PRE-BIG BUY WATCH" if active and direction == "UP" else "PRE-BIG SELL WATCH" if active else "WATCH" if is_compressed and volume_build >= 1.10 else "WAIT",
+            "Early Compression Direction": direction,
+            "Early Compression Score": score,
+            "Early Compression %": round(compression_pct, 2),
+            "Early Compression Volume Build": round(volume_build, 2),
+            "Early Compression Signal Time (IST)": _last_candle_close_time(same_day, 5) if active else None,
+            "Early Compression Reason": (f"5M range contraction {compression_pct:.1f}% of prior base; volume build {volume_build:.2f}x; "
+                f"5M={'UP' if up5 else 'DOWN' if down5 else 'MIXED'}, 15M={d15:+d}, 1H={d1h:+d}; "
+                f"1H liquidity proximity bonus={liq_bonus}. Screening score, not probability."),
+        }
+    except Exception as exc:
+        out = dict(empty)
+        out["Early Compression Reason"] = "Compression agent error: " + str(exc)[:120]
+        return out
+
+
+def _big_impulse_analysis(frame_5m, frame_15m=None, frame_1h=None):
+    """Layer 2: detect an active directional impulse without waiting for a retest.
+    Score is a screening rank, NOT a probability or entry recommendation.
+    """
+    empty = {
+        "Impulse Status": "NO DATA", "Impulse Direction": "WAIT", "Impulse Score": 0,
+        "Impulse ATR Move": None, "Impulse Efficiency": None, "Impulse RVOL": None,
+        "Impulse Stage": "NONE", "Impulse Base Break": "NO",
+        "Impulse Signal Time (IST)": None,
+        "Impulse Reason": "Need 20 completed same-session 5M candles",
+    }
+    req = ["Time", "Open", "High", "Low", "Close", "Volume"]
+    try:
+        if not isinstance(frame_5m, pd.DataFrame) or not set(req).issubset(frame_5m.columns):
+            return empty
+        d = frame_5m[req].copy()
+        d["Time"] = pd.to_datetime(d["Time"], errors="coerce")
+        for col in req[1:]:
+            d[col] = pd.to_numeric(d[col], errors="coerce")
+        d = d.dropna().sort_values("Time").drop_duplicates("Time", keep="last").reset_index(drop=True)
+        if d.empty:
+            return empty
+        session = d[d["Time"].dt.date == d["Time"].iloc[-1].date()].reset_index(drop=True)
+        if len(session) < 20:
+            out = dict(empty)
+            out["Impulse Status"] = "WAIT — SESSION WARM-UP"
+            out["Impulse Reason"] = f"Need 20 same-session 5M candles; have {len(session)}"
+            return out
+        o, h, l, c, v = (session[k].astype(float) for k in ("Open", "High", "Low", "Close", "Volume"))
+        price = float(c.iloc[-1])
+        previous_close = c.shift(1)
+        tr = pd.concat([(h-l), (h-previous_close).abs(), (l-previous_close).abs()], axis=1).max(axis=1)
+        atr = float(tr.tail(14).mean())
+        if price <= 0 or not np.isfinite(atr) or atr <= 0:
+            return empty
+        n = 6
+        move = price - float(c.iloc[-1-n])
+        if abs(move) < 1e-9:
+            out = dict(empty); out["Impulse Status"] = "WAIT"; out["Impulse Reason"] = "No directional 6-candle movement"
+            return out
+        atr_move = move / atr
+        win = session.iloc[-n:]
+        path = float((win["High"] - win["Low"]).sum())
+        efficiency = abs(move) / path if path > 0 else 0.0
+        up = move > 0
+        direction = "UP" if up else "DOWN"
+        candles_with = int((win["Close"] > win["Open"]).sum() if up else (win["Close"] < win["Open"]).sum())
+        range_hi, range_lo = float(win["High"].max()), float(win["Low"].min())
+        loc = (price-range_lo) / max(range_hi-range_lo, 1e-9)
+        loc_ok = loc >= 0.70 if up else loc <= 0.30
+        vol_base_slice = v.iloc[-23:-3] if len(v) >= 23 else v.iloc[:-3]
+        base_vol = float(vol_base_slice.mean()) if len(vol_base_slice) else 0.0
+        rvol = float(v.tail(3).mean()) / base_vol if base_vol > 0 else 0.0
+        vwap = _vwap_last_session(session)
+        ema9 = float(c.ewm(span=9, adjust=False).mean().iloc[-1])
+        ema21 = float(c.ewm(span=21, adjust=False).mean().iloc[-1])
+        trend_ok = bool(np.isfinite(vwap) and (price > vwap and ema9 > ema21 if up else price < vwap and ema9 < ema21))
+
+        def _htf_direction(frame):
+            try:
+                if not isinstance(frame, pd.DataFrame) or "Close" not in frame:
+                    return 0
+                cc = pd.to_numeric(frame["Close"], errors="coerce").dropna()
+                if len(cc) < 20:
+                    return 0
+                e20 = float(cc.ewm(span=20, adjust=False).mean().iloc[-1])
+                return 1 if float(cc.iloc[-1]) > e20 else -1 if float(cc.iloc[-1]) < e20 else 0
+            except Exception:
+                return 0
+        align15, align1h = _htf_direction(frame_15m), _htf_direction(frame_1h)
+        wanted = 1 if up else -1
+        opposed = align15 == -wanted or align1h == -wanted
+        base = session.iloc[-18:-6]
+        base_break = False
+        if len(base) >= 10:
+            base_hi, base_lo = float(base["High"].max()), float(base["Low"].min())
+            base_width_pct = (base_hi-base_lo) / price * 100.0
+            base_break = base_width_pct <= 1.2 and ((up and price > base_hi) or (not up and price < base_lo))
+        extension_atr = abs(price-ema21) / atr
+        extended = extension_atr > 3.5 or abs(atr_move) > 6.0
+        score = min(30.0, abs(atr_move)/4.0*30.0)
+        score += min(20.0, efficiency/0.6*20.0)
+        score += 20 if rvol >= 2.0 else 12 if rvol >= 1.5 else 6 if rvol >= 1.2 else 0
+        score += 15 if trend_ok else 0
+        score += (8 if align15 == wanted else 0) + (7 if align1h == wanted else 0)
+        score += 5 if base_break else 0
+        score = int(min(100, round(score)))
+        full = abs(atr_move) >= 2.5 and efficiency >= 0.40 and candles_with >= 4 and loc_ok and rvol >= 1.2 and trend_ok and not opposed
+        building = abs(atr_move) >= 1.5 and rvol >= 1.0 and trend_ok and not opposed and candles_with >= 3
+        if full:
+            status = f"BIG IMPULSE {direction}"
+        elif building:
+            status = f"IMPULSE BUILDING {direction}"
+        else:
+            status, direction = "WAIT", "WAIT"
+        stage = "NONE" if status == "WAIT" else "EXTENDED — DON'T CHASE" if extended else "EARLY / ACTIVE"
+        return {
+            "Impulse Status": status, "Impulse Direction": direction, "Impulse Score": score,
+            "Impulse ATR Move": round(atr_move, 2), "Impulse Efficiency": round(efficiency, 2),
+            "Impulse RVOL": round(rvol, 2), "Impulse Stage": stage,
+            "Impulse Base Break": "YES" if base_break else "NO",
+            "Impulse Signal Time (IST)": _last_candle_close_time(session, 5) if status != "WAIT" else None,
+            "Impulse Reason": (f"6-bar move {atr_move:+.1f} ATR; efficiency {efficiency:.2f}; {candles_with}/6 candles with move; "
+                f"RVOL {rvol:.2f}x; VWAP/EMA {'aligned' if trend_ok else 'not aligned'}; 15M {align15:+d}, 1H {align1h:+d}. "
+                "Screening score, not probability."),
+        }
+    except Exception as exc:
+        out = dict(empty)
+        out["Impulse Reason"] = "Impulse error: " + str(exc)[:120]
+        return out
+
+
+def _extended_move_warning(impulse):
+    """Layer 3: explicitly flag stretched moves to discourage late chasing."""
+    stage = str((impulse or {}).get("Impulse Stage", "NONE")).upper()
+    if "EXTENDED" in stage:
+        return {"Extended Move Warning": "EXTENDED — DON'T CHASE", "Extended Move Reason": "Price is stretched versus EMA21/ATR; wait for a fresh setup."}
+    if str((impulse or {}).get("Impulse Status", "")).startswith("BIG IMPULSE"):
+        return {"Extended Move Warning": "ACTIVE — CHECK RISK", "Extended Move Reason": "Impulse is active; check distance to invalidation and avoid chasing."}
+    return {"Extended Move Warning": "NOT EXTENDED", "Extended Move Reason": "No extension threshold triggered."}
+
+
 def _make_result_row(symbol, yahoo_symbol, payload):
     frames = payload.get("frames", {})
     quality = _data_quality_gate(frames)
@@ -3187,7 +3421,8 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         "1H": analyses["1H"]["direction"], "5M Score": analyses["5M"]["score"],
         "15M Score": analyses["15M"]["score"], "1H Score": analyses["1H"]["score"],
         "5M Candles": analyses["5M"]["candles"], "15M Candles": analyses["15M"]["candles"],
-        "1H Candles": analyses["1H"]["candles"], "Last Price": analyses["15M"]["close"],
+        "1H Candles": analyses["1H"]["candles"],
+        "Last Price": analyses["5M"]["close"] if analyses["5M"].get("close") is not None else analyses["15M"]["close"],
         "15M RSI": analyses["15M"]["rsi"], "Errors": " | ".join(payload.get("errors", [])),
         "Data Quality": quality["status"],
         "Data Quality Reason": quality["reason"],
@@ -3212,6 +3447,9 @@ def _make_result_row(symbol, yahoo_symbol, payload):
     row.update(_prebig_5m_analysis(frame_5m))
     row.update(_slow_price_volume_analysis(frame_5m, frame_15m))
     row.update(_advanced_big_movement_analysis(frame_5m, frame_15m, frame_1h))
+    impulse_result = _big_impulse_analysis(frame_5m, frame_15m, frame_1h)
+    row.update(impulse_result)
+    row.update(_extended_move_warning(impulse_result))
     row.update(_amd_stage_analysis(frame_5m, frame_15m))
     row.update(_directional_pre_move_engine(frame_5m))
     pre_direction = row.get("Pre-Move Direction", "WAIT")
@@ -3262,6 +3500,7 @@ def _make_result_row(symbol, yahoo_symbol, payload):
     row.update(_liquidity_levels_and_sweeps(frame_15m, timeframe_minutes=15))
     # Additive Pine-compatible 15M pivot/sweep calculation; legacy liquidity fields stay intact.
     row.update(_pine_15m_liquidity_engine(frame_15m, pivot_len=5, atr_len=14, equal_atr_tolerance=0.15))
+    row.update(_early_compression_agent(frame_5m, frame_15m, frame_1h, row))
     row.update(_extra_formulas(frame_5m, row))
     row.update(_breakout_breakdown_signal(frame_15m))
     row.update(_multi_tf_breakout(frames))
@@ -3336,6 +3575,10 @@ def _make_result_row(symbol, yahoo_symbol, payload):
     # PRE-BIG, AI, breakout, AMD and other agents remain informational.
     # They cannot independently create a final BUY/SELL.
     # ==============================================================
+    legacy_final_signal = str(row.get("Final Signal", "WAIT") or "WAIT").strip().upper()
+    legacy_action_signal = str(row.get("Action Signal", "") or "").strip()
+    row["Legacy Final Signal"] = legacy_final_signal
+    row["Legacy Action Signal"] = legacy_action_signal
     liq_signal = str(row.get("1H→5M Signal", "WAIT") or "WAIT").strip().upper()
     liq_confirmation = str(
         row.get("1H→5M Confirmation", "NOT CONFIRMED") or "NOT CONFIRMED"
@@ -3368,8 +3611,22 @@ def _make_result_row(symbol, yahoo_symbol, payload):
             row["Stop Loss"] = None
             row["Target Price"] = None
     else:
-        row["Final Signal"] = "WAIT"
-        row["Action Signal"] = "WAIT — 1H LIQUIDITY SWEEP + NEXT COMPLETED 5M CONFIRMATION REQUIRED"
+        # A data-quality failure must remain NO DATA. For valid data, strict
+        # final BUY/SELL still requires the 1H sweep + next completed 5M bar.
+        if not data_quality_ok:
+            row["Final Signal"] = "NO DATA"
+            row["Action Signal"] = "NO DATA — " + str(row.get("Data Quality Reason", "DATA QUALITY FAIL"))
+        else:
+            row["Final Signal"] = "WAIT"
+            # Preserve informative agent labels (PRE-BIG, SWEEP, BREAKOUT,
+            # IMPULSE/WATCH) without promoting them to executable entries.
+            keep_prefixes = ("PRE-BIG", "SWEEP", "BREAKOUT", "BREAKDOWN", "FALSE", "BIG IMPULSE", "IMPULSE", "WATCH", "EXTENDED")
+            if legacy_action_signal and legacy_action_signal.upper().startswith(keep_prefixes):
+                row["Action Signal"] = legacy_action_signal
+            elif legacy_final_signal.startswith(("PRE-BIG", "SWEEP", "BREAKOUT", "BREAKDOWN")):
+                row["Action Signal"] = legacy_final_signal
+            else:
+                row["Action Signal"] = "WAIT — 1H LIQUIDITY SWEEP + NEXT COMPLETED 5M CONFIRMATION REQUIRED"
         row["Entry Price"] = None
         row["Stop Loss"] = None
         row["Target Price"] = None
@@ -4419,10 +4676,15 @@ def _merge_remote_candle_cache(url, headers):
             conn.execute("ATTACH DATABASE ? AS remote", (str(tmp),))
             try:
                 before = conn.total_changes
-                conn.execute("""INSERT OR REPLACE INTO candles
+                conn.execute("""INSERT INTO candles
                     (symbol,timeframe,candle_time,open,high,low,close,volume,saved_at)
                     SELECT symbol,timeframe,candle_time,open,high,low,close,volume,saved_at
-                    FROM remote.candles""")
+                    FROM remote.candles
+                    WHERE 1
+                    ON CONFLICT(symbol,timeframe,candle_time) DO UPDATE SET
+                        open=excluded.open, high=excluded.high, low=excluded.low,
+                        close=excluded.close, volume=excluded.volume, saved_at=excluded.saved_at
+                    WHERE COALESCE(excluded.saved_at, '') > COALESCE(candles.saved_at, '')""")
                 conn.execute("DELETE FROM candles WHERE timeframe='1H' AND substr(candle_time,12,5)='15:15'")
                 merged = conn.total_changes - before
                 conn.commit()
@@ -4779,6 +5041,7 @@ def _capture_signal_events(result, reference_time=None):
     now_text = datetime.now(IST).isoformat(timespec="seconds")
     actionable = {"BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL"}
     rows = []
+    early_watch_rows = []
     for _, row in result.iterrows():
         if str(row.get("Data Quality", "PASS")).strip().upper() != "PASS":
             continue
@@ -4821,9 +5084,28 @@ def _capture_signal_events(result, reference_time=None):
         elif breakout in ("BREAKOUT", "BREAKDOWN") and multi in ("BREAKOUT CONFIRMED", "BREAKDOWN CONFIRMED"):
             signal_type = f"CONFIRMED {breakout}"
             direction = "UP" if breakout == "BREAKOUT" else "DOWN"
+        # Record the early liquidity sweep independently of any later
+        # confirmed/agent signal. It is WATCH-only and never an accuracy trade.
+        early_label = str(row.get("1H→5M Early Signal", "WAIT") or "WAIT").strip().upper()
+        early_stamp = _as_ist_timestamp(row.get("1H→5M Early Signal Time (IST)"))
+        if early_label.startswith(("EARLY BUY", "EARLY SELL")) and early_stamp is not None and _is_fresh_signal_time(early_stamp, now=reference_time):
+            early_direction = "UP" if early_label.startswith("EARLY BUY") else "DOWN"
+            early_price = _safe_num(row.get("Last Price"), 0.0)
+            if early_price > 0:
+                early_text = early_stamp.isoformat(timespec="seconds")
+                early_type = f"1H→5M {early_label} — WATCH ONLY"
+                early_key = f"{symbol}|{early_type}|{early_text}"
+                early_watch_rows.append((early_key, symbol, str(row.get("Yahoo Symbol", "") or "").strip(),
+                    early_type, early_direction, float(early_price), early_text, now_text, now_text))
         if not signal_type:
             continue
-        candle_time = _as_ist_timestamp(row.get("Signal Time (IST)"))
+        # Confirmed 1H→5M entries are timestamped at the 5M confirmation
+        # candle close, not the older 15M reporting candle close.
+        event_time_value = row.get("1H→5M Confirm Candle Time (IST)") if (
+            final_signal in ("BUY", "SELL") and
+            str(row.get("1H→5M Confirmation", "")).strip().upper() == "CONFIRMED"
+        ) else row.get("Signal Time (IST)")
+        candle_time = _as_ist_timestamp(event_time_value)
         if candle_time is None or not _is_fresh_signal_time(candle_time, now=reference_time):
             continue
         price = _safe_num(row.get("Entry Price"), 0.0)
@@ -4836,18 +5118,23 @@ def _capture_signal_events(result, reference_time=None):
         ctext = candle_time.isoformat(timespec="seconds")
         rows.append((f"{symbol}|{signal_type}|{ctext}", symbol, yahoo_symbol, signal_type, direction,
                      float(price), ctext, now_text, now_text, stop, target))
-    if not rows:
+    if not rows and not early_watch_rows:
         return 0
     with _memory_connect() as conn:
-        rows = _drop_recent_duplicate_events(conn, rows)
-        if not rows:
-            return 0
+        rows = _drop_recent_duplicate_events(conn, rows) if rows else []
         before = conn.total_changes
-        conn.executemany("""INSERT OR IGNORE INTO signal_events
+        if rows:
+            conn.executemany("""INSERT OR IGNORE INTO signal_events
             (event_key,symbol,yahoo_symbol,signal_type,direction,signal_price,
              signal_time_ist,created_at_ist,current_price_time_ist,stop_price,target_price,
              risk_reward,data_status,status,outcome)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,1.5,'WAITING','ACTIVE','PENDING')""", rows)
+        if early_watch_rows:
+            # WATCH rows are excluded from ACTIVE price tracking and accuracy stats.
+            conn.executemany("""INSERT OR IGNORE INTO signal_events
+                (event_key,symbol,yahoo_symbol,signal_type,direction,signal_price,
+                 signal_time_ist,created_at_ist,current_price_time_ist,data_status,status,outcome)
+                VALUES (?,?,?,?,?,?,?,?,?,'EARLY WATCH','WATCH','NOT A TRADE')""", early_watch_rows)
         return conn.total_changes - before
 
 
@@ -4931,6 +5218,25 @@ def _capture_big_move_events(result, reference_time=None):
             cands.append((pre, str(row.get("PRE-BIG Direction", "WAIT")), _safe_num(row.get("PRE-BIG Score")),
                           "5M PRE-BIG", row.get("PRE-BIG Range High"), row.get("PRE-BIG Range Low"),
                           row.get("PRE-BIG RVOL"), row.get("PRE-BIG Reason")))
+        # New additive 3-layer system: compression watch + impulse + extension warning.
+        comp_dir = str(row.get("Early Compression Direction", "WAIT") or "WAIT").upper()
+        comp_status = str(row.get("Early Compression Status", "") or "").upper()
+        comp_score = _safe_num(row.get("Early Compression Score"), 0)
+        if comp_dir in ("UP", "DOWN") and comp_status in ("PRE-BIG BUY WATCH", "PRE-BIG SELL WATCH") and comp_score >= 55:
+            cands.append(("PRE-BIG BUY WATCH" if comp_dir == "UP" else "PRE-BIG SELL WATCH", comp_dir,
+                          comp_score, "EARLY COMPRESSION", row.get("Big Move Range High"), row.get("Big Move Range Low"),
+                          row.get("Impulse RVOL"), row.get("Early Compression Reason")))
+        impulse_status = str(row.get("Impulse Status", "") or "").upper()
+        impulse_dir = str(row.get("Impulse Direction", "WAIT") or "WAIT").upper()
+        impulse_score = _safe_num(row.get("Impulse Score"), 0)
+        if impulse_status in ("BIG IMPULSE UP", "BIG IMPULSE DOWN") and impulse_dir in ("UP", "DOWN") and impulse_score >= 60:
+            cands.append((impulse_status, impulse_dir, impulse_score, "5M IMPULSE",
+                          row.get("Big Move Range High"), row.get("Big Move Range Low"), row.get("Impulse RVOL"),
+                          f"{row.get('Impulse Stage')}: {row.get('Impulse Reason')}"))
+        elif impulse_status in ("IMPULSE BUILDING UP", "IMPULSE BUILDING DOWN") and impulse_dir in ("UP", "DOWN") and impulse_score >= 55:
+            cands.append((impulse_status, impulse_dir, impulse_score, "5M IMPULSE BUILDING",
+                          row.get("Big Move Range High"), row.get("Big Move Range Low"), row.get("Impulse RVOL"),
+                          row.get("Impulse Reason")))
         v2_dir = str(row.get("Big Move V2 Direction", "WAIT") or "WAIT").upper()
         if v2_dir in ("UP", "DOWN") and _safe_num(row.get("Big Move V2 Score"), 0) >= 70:
             cands.append((f"BIG MOVE V2 {v2_dir}", v2_dir, _safe_num(row.get("Big Move V2 Score")),
@@ -6044,6 +6350,20 @@ def show_ai_multi_agent_scanner(client=None):
     for col_name, default_value in early_defaults.items():
         if col_name not in result.columns:
             result[col_name] = default_value
+    impulse_defaults = {
+        "Early Compression Status": "NOT CALCULATED", "Early Compression Direction": "WAIT",
+        "Early Compression Score": 0, "Early Compression %": None,
+        "Early Compression Volume Build": None, "Early Compression Signal Time (IST)": None,
+        "Early Compression Reason": "Run a fresh scan to calculate the compression agent",
+        "Impulse Status": "NOT CALCULATED", "Impulse Direction": "WAIT", "Impulse Score": 0,
+        "Impulse ATR Move": None, "Impulse Efficiency": None, "Impulse RVOL": None,
+        "Impulse Stage": "NONE", "Impulse Base Break": "NO", "Impulse Signal Time (IST)": None,
+        "Impulse Reason": "Run a fresh scan to calculate the momentum impulse agent",
+        "Extended Move Warning": "NOT CALCULATED", "Extended Move Reason": "Run a fresh scan",
+    }
+    for col_name, default_value in impulse_defaults.items():
+        if col_name not in result.columns:
+            result[col_name] = default_value
     directional_pre_move_defaults = {
         "Directional Pre-Move": "NOT CALCULATED",
         "Pre-Move Direction": "WAIT",
@@ -6173,6 +6493,9 @@ def show_ai_multi_agent_scanner(client=None):
         "Liquidity State", "Upside Sweep", "Downside Sweep",
         "Buy-side Liquidity", "Sell-side Liquidity", "Big Volume Class", "Big Volume Side",
         "5M RVOL", "15M RVOL", "5M", "15M", "1H",
+        "Early Compression Status", "Early Compression Direction", "Early Compression Score",
+        "Early Compression Volume Build", "Impulse Status", "Impulse Direction", "Impulse Score",
+        "Impulse ATR Move", "Impulse RVOL", "Impulse Stage", "Extended Move Warning",
         "Signal Time (IST)", "Scan Time (IST)", "Best Stock Reason",
     ] if c in quick_view.columns]
     st.caption("5M = primary trigger • 15M = direction confirmation • 1H = context. PRE-BIG = early watch, not confirmed. Order-book depth is not included; Yahoo Finance OHLCV is the only market-data source.")
@@ -6514,6 +6837,11 @@ def show_ai_multi_agent_scanner(client=None):
             "AI Direction", "AI Up Model Estimate %", "AI Down Model Estimate %",
             "AI Sideways Model Estimate %", "AI Brain Signal", "AI Model Status",
             "Advanced Big Move", "Big Move Direction", "Big Move Score", "False Breakout Risk",
+            "Early Compression Status", "Early Compression Direction", "Early Compression Score",
+            "Early Compression %", "Early Compression Volume Build", "Early Compression Signal Time (IST)",
+            "Early Compression Reason", "Impulse Status", "Impulse Direction", "Impulse Score",
+            "Impulse ATR Move", "Impulse Efficiency", "Impulse RVOL", "Impulse Stage", "Impulse Base Break",
+            "Impulse Signal Time (IST)", "Impulse Reason", "Extended Move Warning", "Extended Move Reason",
             "Breakout Retest Status", "5M Retest Check", "15M Trend Check", "Momentum Continuation", "Big Move Range High",
             "Big Move Range Low", "Big Move RVOL", "Big Move Reason",
             "AMD Stage", "AMD Signal", "AMD Base High", "AMD Base Low", "AMD RVOL", "AMD Reason", "Target Price",
