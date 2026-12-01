@@ -57,6 +57,8 @@ SESSION_OPEN = pd.Timedelta(hours=9, minutes=15)
 SESSION_CLOSE = pd.Timedelta(hours=15, minutes=30)
 # NSE 2026 equity holidays. Update this set when NSE publishes each new calendar.
 # Source: NSE India - Market Timings & Holidays (2026 Equities calendar).
+# Do not guess festival dates for 2027; refresh this set when NSE publishes 2027.
+NSE_HOLIDAY_CALENDAR_VERIFIED_THROUGH = 2026
 NSE_HOLIDAYS = {
     "2026-01-15", "2026-01-26", "2026-03-03", "2026-03-26",
     "2026-03-31", "2026-04-03", "2026-04-14", "2026-05-01",
@@ -397,13 +399,18 @@ def _memory_stats():
 # Live Dashboard configuration. Dashboard refresh is separate from a full market scan.
 LIVE_DASHBOARD_REFRESH_SECONDS = 60
 LIVE_TRACKING_MINUTES = (1, 5, 10, 15, 30)
-LIVE_EVENT_MAX_AGE_MINUTES = 180
+# Keep strict FINAL events open long enough to resolve across subsequent sessions.
+# Yahoo 1m history is fetched with a 5d window so a delayed tracker can backfill.
+LIVE_EVENT_MAX_AGE_MINUTES = 3 * 24 * 60
 LIVE_YAHOO_BATCH_SIZE = 50
 _LIVE_PRICE_REFRESH_LOCK = threading.Lock()
 _LIVE_PRICE_LAST_REFRESH_MONOTONIC = 0.0
 _LIVE_LIQUIDITY_REFRESH_LOCK = threading.Lock()
 _LIVE_YF_LOCK = _YF_LOCK  # shared lock prevents concurrent yfinance downloads
 _LIVE_LIQUIDITY_LAST_REFRESH_MONOTONIC = 0.0
+_LIVE_SIGNAL_TRACKER_THREAD = None
+_LIVE_SIGNAL_TRACKER_LOCK = threading.Lock()
+_LIVE_SIGNAL_TRACKER_INTERVAL_SECONDS = 60
 
 
 def _as_ist_timestamp(value):
@@ -540,7 +547,7 @@ def _capture_liquidity_sweep_events(result, reference_time=None):
                              float(level) if np.isfinite(level) else None,
                              direction, stamp_text, now_text,
                              _safe_num(row.get(f"{tf} Candle Volume"), 0.0),
-                             _safe_num(row.get(f"{tf} Average Volume 20"), 0.0),
+                             _safe_num(row.get(f"{tf} Same-slot Avg Volume"), 0.0),
                              _safe_num(row.get(f"{tf} RVOL"), 0.0)))
     if not rows:
         return 0
@@ -550,36 +557,8 @@ def _capture_liquidity_sweep_events(result, reference_time=None):
             (event_key,symbol,timeframe,event_type,level,direction,signal_time_ist,captured_at_ist,candle_volume,average_volume,rvol)
             VALUES (?,?,?,?,?,?,?,?,?,?,?)""", rows)
         inserted = conn.total_changes - before
-        # Promote confirmed 15M sweep events into the same live accuracy ledger.
-        sweep_rows = []
-        for _, row in result.iterrows():
-            if str(row.get("Data Quality", "PASS")).strip().upper() != "PASS":
-                continue
-            symbol = str(row.get("Symbol", "") or "").strip()
-            if not symbol:
-                continue
-            for sweep_name, flag_col, time_col, direction in (
-                ("SWEEP UP", "Upside Sweep", "Upside Sweep Time (IST)", "DOWN"),
-                ("SWEEP DOWN", "Downside Sweep", "Downside Sweep Time (IST)", "UP"),
-            ):
-                if str(row.get(flag_col, "NO")).upper() != "YES":
-                    continue
-                stamp = _as_ist_timestamp(row.get(time_col))
-                entry = _safe_num(row.get("15M Close"), _safe_num(row.get("Last Price"), 0.0))
-                if stamp is None or entry <= 0 or not _is_fresh_signal_time(stamp, now=reference_time):
-                    continue
-                stop, target = _risk_levels_for_event(row, direction, entry)
-                stamp_text = stamp.isoformat(timespec="seconds")
-                event_key = f"{symbol}|{sweep_name}|{stamp_text}"
-                sweep_rows.append((event_key, symbol, str(row.get("Yahoo Symbol", "") or "").strip(),
-                    sweep_name, direction, entry, stamp_text, now_text, now_text, stop, target))
-        sweep_rows = _drop_recent_duplicate_events(conn, sweep_rows)
-        if sweep_rows:
-            conn.executemany("""INSERT OR IGNORE INTO signal_events
-                (event_key,symbol,yahoo_symbol,signal_type,direction,signal_price,
-                 signal_time_ist,created_at_ist,current_price_time_ist,stop_price,target_price,
-                 risk_reward,data_status,status,outcome)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,1.5,'WAITING','ACTIVE','PENDING')""", sweep_rows)
+        # Sweeps remain in liquidity_sweep_events and the live liquidity feed.
+        # They are context/watch events, not confirmed BUY/SELL trade entries.
         return conn.total_changes - before
 
 
@@ -688,7 +667,7 @@ def _refresh_live_signal_prices():
                 return {"updated": updated, "error": None, "symbols": len(tickers), "skipped": True}
             try:
                 data = yf.download(
-                    tickers=list(batch), period="1d", interval="1m",
+                    tickers=list(batch), period="5d", interval="1m",
                     auto_adjust=False, actions=False, progress=False,
                     threads=False, group_by="ticker", timeout=20,
                 )
@@ -788,31 +767,63 @@ def _refresh_live_signal_prices():
         return {"updated": updated, "error": str(exc)[:300], "symbols": len(tickers)}
 
 
+def _live_signal_tracker_loop():
+    """Resolve active FINAL signal outcomes independently of browser fragments."""
+    while True:
+        try:
+            _refresh_live_signal_prices()
+        except Exception:
+            # Tracking is best-effort and must never terminate the Streamlit app.
+            pass
+        time.sleep(_LIVE_SIGNAL_TRACKER_INTERVAL_SECONDS)
+
+
+def _ensure_live_signal_tracker():
+    """Start one process-local daemon tracker; repeated Streamlit reruns are safe."""
+    global _LIVE_SIGNAL_TRACKER_THREAD
+    with _LIVE_SIGNAL_TRACKER_LOCK:
+        if _LIVE_SIGNAL_TRACKER_THREAD is not None and _LIVE_SIGNAL_TRACKER_THREAD.is_alive():
+            return True
+        worker = threading.Thread(
+            target=_live_signal_tracker_loop,
+            name="nse-live-signal-outcome-tracker", daemon=True,
+        )
+        _LIVE_SIGNAL_TRACKER_THREAD = worker
+        worker.start()
+        return True
+
+
 def _render_live_volume_expansion_panel():
-    """Display completed 5M/15M/1H candles with volume >= 2x prior 20-bar average."""
-    st.markdown("#### 🔊 LIVE HIGH VOLUME STOCKS — RVOL ≥ 2.0x")
+    """Display completed 5M/15M/1H candles with volume >= 5x prior 20-bar average."""
+    st.markdown("#### 🔊 LIVE HIGH VOLUME STOCKS — RVOL ≥ 5.0x")
     vol = _load_volume_expansion_events()
+    if not vol.empty:
+        vol = vol[pd.to_numeric(vol["rvol"], errors="coerce") >= BIG_VOL_RVOL_MIN].copy()
     if vol.empty:
-        st.info("2x లేదా అంతకంటే ఎక్కువ Relative Volume ఉన్న completed-candle signals ఇంకా save కాలేదు. Fresh scan run చేయండి.")
+        st.info("5x లేదా అంతకంటే ఎక్కువ Relative Volume ఉన్న completed-candle signals ఇంకా save కాలేదు. Fresh scan run చేయండి.")
         return
     vol = vol.copy()
     vol["Signal Time (IST)"] = pd.to_datetime(vol["signal_time_ist"], errors="coerce", utc=True).dt.tz_convert(IST).dt.strftime("%Y-%m-%d %H:%M:%S IST")
     vol = vol.rename(columns={"symbol":"Stock", "timeframe":"Timeframe", "direction":"Candle Direction",
-        "candle_volume":"Candle Volume", "average_volume":"Average Volume (20)",
+        "candle_volume":"Candle Volume", "average_volume":"Same-slot Avg Volume",
         "rvol":"RVOL", "last_price":"LTP"})
     vol["Volume Signal"] = np.where(vol["Candle Direction"].eq("BUY"), "BUY VOLUME WATCH", "SELL VOLUME WATCH")
-    cols = ["Stock", "Timeframe", "LTP", "Candle Direction", "Candle Volume", "Average Volume (20)", "RVOL", "Volume Signal", "Signal Time (IST)"]
+    cols = ["Stock", "Timeframe", "LTP", "Candle Direction", "Candle Volume", "Same-slot Avg Volume", "RVOL", "Volume Signal", "Signal Time (IST)"]
     st.dataframe(vol[cols].head(150), hide_index=True, **_stretch())
-    st.caption("Alert threshold: completed candle volume ≥ 2.0 × average of the previous 20 completed candles. RVOL 2.0–2.99x = strong; ≥3x = extreme. Candle-body direction is a watch only, not proof of executed buying/selling.")
+    st.caption("Alert threshold: completed candle volume ≥ 5.0 × the prior sessions' same-time-slot average (5M / 15M / 1H). RVOL 5.0–7.99x = BIG VOLUME; ≥8x = EXTREME. Opening slots without enough historical same-slot samples are suppressed. Candle-body direction is a watch only, not proof of executed buying/selling.")
 
 
 def _render_live_dashboard_body():
     """Render dashboard using SQLite; price refresh is throttled by the fragment clock."""
-    refresh_result = _refresh_live_signal_prices()
-    liquidity_refresh = _refresh_live_liquidity_touches(max_symbols=100)
+    _ensure_live_signal_tracker()
+    _ensure_live_liquidity_tracker()
     events, snapshots = _load_live_signal_events()
+    refresh_result = {"updated": 0, "error": None, "symbols": 0, "background": True}
+    liquidity_refresh = {"checked": 0, "new_events": 0, "error": None,
+                         "background": True,
+                         "message": "Background liquidity polling runs every 60 seconds during verified NSE market hours."}
     st.subheader("📡 LIVE MARKET DASHBOARD")
-    st.caption("Dashboard refresh: 60 seconds • Independent 1M liquidity-touch polling (nearest 100 saved levels) • Full Big Move scan remains separate")
+    st.caption("Dashboard reads saved SQLite events • FINAL outcome tracking runs in a process-local background thread • Full Big Move scan remains separate")
     _render_live_liquidity_touch_monitor(liquidity_refresh)
     if refresh_result.get("error"):
         st.warning(f"Yahoo price update issue: {refresh_result['error']}. Last saved prices are retained and labelled by age.")
@@ -846,18 +857,32 @@ def _render_live_dashboard_body():
         update_times.isna() | pd.to_numeric(events["current_price"], errors="coerce").isna(), "NO DATA",
         np.where(update_age <= 3, "YAHOO UPDATED", np.where(update_age <= 10, "DELAYED", "STALE")),
     )
-    # Historical accuracy uses only resolved WIN/LOSS outcomes; PENDING/EXPIRED are excluded.
-    resolved = events[events["outcome"].isin(["WIN", "LOSS"])].copy()
-    st.markdown("#### 🎯 LIVE SIGNAL ACCURACY — 1:1.5 RISK / REWARD")
-    accuracy_types = ["BUY", "SELL", "SWEEP UP", "SWEEP DOWN"]
-    acc_cols = st.columns(4)
-    for col, label in zip(acc_cols, accuracy_types):
-        subset = resolved[resolved["signal_type"].astype(str).str.upper().str.startswith(label)]
+    # Accuracy includes only strict-gate FINAL BUY/SELL trades. Liquidity sweeps
+    # and agent confirmations remain separate watch/context events.
+    resolved = events[
+        events["outcome"].isin(["WIN", "LOSS"])
+        & events["signal_type"].astype(str).str.upper().str.startswith(("FINAL BUY", "FINAL SELL"))
+    ].copy()
+    st.markdown("#### 🎯 LIVE SIGNAL ACCURACY — STRICT FINAL BUY/SELL — 1:1.5 RISK / REWARD")
+    accuracy_types = [("FINAL BUY", "BUY"), ("FINAL SELL", "SELL")]
+    acc_cols = st.columns(2)
+    for col, (prefix, label) in zip(acc_cols, accuracy_types):
+        subset = resolved[resolved["signal_type"].astype(str).str.upper().str.startswith(prefix)]
         count = len(subset)
         wins = int((subset["outcome"] == "WIN").sum())
         accuracy = (wins / count * 100.0) if count else 0.0
         col.metric(label, f"{accuracy:.1f}%" if count else "N/A", f"{wins}/{count} WIN")
-    st.caption("Accuracy = WIN ÷ (WIN + LOSS) × 100. Pending, expired, MISSED (target or stop already reached before detection) or data-missing signals are not counted. Same 1-minute candle touching both Target and Stop Loss is conservatively counted as LOSS.")
+    expired_count = int((events["status"].astype(str).str.upper() == "EXPIRED").sum())
+    missed_count = int((events["outcome"].astype(str).str.upper() == "MISSED").sum())
+    total_resolved = int(len(resolved))
+    wins_all = int((resolved["outcome"] == "WIN").sum())
+    losses_all = int((resolved["outcome"] == "LOSS").sum())
+    expectancy_r = ((wins_all * 1.5 - losses_all * 1.0) / total_resolved) if total_resolved else None
+    acc_extra = st.columns(3)
+    acc_extra[0].metric("Expired", f"{expired_count:,}")
+    acc_extra[1].metric("MISSED", f"{missed_count:,}")
+    acc_extra[2].metric("Expectancy (R)", f"{expectancy_r:+.2f}R" if expectancy_r is not None else "N/A")
+    st.caption("Win rate = WIN ÷ (WIN + LOSS). At a 1:1.5 reward/risk, theoretical breakeven is 40% before costs/slippage. Expired and MISSED are shown separately, not counted as WIN/LOSS. If one 1M candle touches both stop and target, LOSS is counted conservatively.")
 
     active = events[events["status"] == "ACTIVE"].copy()
     fresh = active[active["_age_min"] <= 5].copy()
@@ -880,7 +905,7 @@ def _render_live_dashboard_body():
               "created_at_ist": "Detected Time (IST)", "status": "Event Status"}
     st.markdown("#### 🔴 LIVE BUY / SELL / SWEEP SIGNALS")
     live_signal_rows = active[active["signal_type"].astype(str).str.upper().str.contains(
-        r"^(BUY|SELL|SWEEP UP|SWEEP DOWN)", regex=True, na=False
+        r"^(FINAL BUY|FINAL SELL|SWEEP UP|SWEEP DOWN)", regex=True, na=False
     )].copy()
     if live_signal_rows.empty:
         st.caption("ప్రస్తుతం Active BUY / SELL / SWEEP UP / SWEEP DOWN signals లేవు.")
@@ -942,6 +967,11 @@ def _is_market_hours(now=None):
         now = now.replace(tzinfo=IST)
     else:
         now = now.astimezone(IST)
+    # Fail closed when the official holiday calendar has not been verified
+    # for this year. This disables auto-scan and live polling, while manual
+    # scans remain available to the user.
+    if now.year > NSE_HOLIDAY_CALENDAR_VERIFIED_THROUGH:
+        return False
     if now.weekday() >= 5 or now.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
         return False
     return (now.hour, now.minute) >= (9, 15) and (now.hour, now.minute) < (15, 30)
@@ -1233,8 +1263,45 @@ def _agent_result(direction="WAIT", score=0, reason="No clear setup"):
     return {"direction": direction, "score": int(score), "reason": reason}
 
 
+def _same_slot_volume_baseline(frame, timeframe_minutes, fallback_avg=0.0, min_observations=3):
+    """Compare a completed candle with prior sessions' same clock-time candles.
+
+    This prevents 09:15 opening volume from being compared with yesterday's
+    quiet closing bars. If there are too few same-slot observations during the
+    first hour, return 0 so no opening-volume spike is promoted to an alert.
+    """
+    try:
+        if not isinstance(frame, pd.DataFrame) or frame.empty or not {"Time", "Volume"}.issubset(frame.columns):
+            return _safe_num(fallback_avg, 0.0)
+        # The helper is read-only; avoid copying every OHLCV column for each
+        # of the repeated per-symbol RVOL calculations.
+        times = pd.to_datetime(frame["Time"], errors="coerce")
+        volumes = pd.to_numeric(frame["Volume"], errors="coerce")
+        valid = times.notna() & volumes.notna() & (volumes >= 0)
+        if not bool(valid.any()):
+            return _safe_num(fallback_avg, 0.0)
+        times, volumes = times[valid], volumes[valid]
+        latest_time = times.iloc[-1]
+        same_slot = (
+            (times.dt.hour == latest_time.hour)
+            & (times.dt.minute == latest_time.minute)
+            & (times.dt.date < latest_time.date())
+        )
+        samples = volumes.loc[same_slot].tail(20)
+        if len(samples) >= int(min_observations):
+            value = _safe_num(samples.mean(), 0.0)
+            return value if value > 0 else 0.0
+        session_minute = latest_time.hour * 60 + latest_time.minute - (9 * 60 + 15)
+        opening_guard = max(60, int(timeframe_minutes) * 2)
+        if 0 <= session_minute <= opening_guard:
+            return 0.0
+        return _safe_num(fallback_avg, 0.0)
+    except Exception:
+        return _safe_num(fallback_avg, 0.0)
+
+
 def _liquidity_levels_and_sweeps(df, lookback=30, timeframe_minutes=15):
-    """Detect liquidity levels and confirmed sweeps with their candle-close times in IST."""
+    """Use the latest confirmed swing high/low as liquidity levels; detect sweeps in IST."""
     empty = {
         "Buy-side Liquidity": None, "Sell-side Liquidity": None,
         "Buy-side Liquidity Time (IST)": None, "Sell-side Liquidity Time (IST)": None,
@@ -1242,14 +1309,15 @@ def _liquidity_levels_and_sweeps(df, lookback=30, timeframe_minutes=15):
         "Upside Sweep": "NO", "Downside Sweep": "NO",
         "Upside Sweep Time (IST)": None, "Downside Sweep Time (IST)": None,
         "Liquidity Sweep Detail": "NO DATA",
-        "Candle Volume": None, "Average Volume 20": None, "RVOL": None,
+        "Candle Volume": None, "Same-slot Avg Volume": None, "RVOL": None,
         "Volume Signal": "NO DATA", "Candle Direction": "WAIT",
     }
     required = {"Time", "Open", "High", "Low", "Close", "Volume"}
     if (df is None or not isinstance(df, pd.DataFrame) or not required.issubset(df.columns)
             or len(df) < max(lookback + 1, 25)):
         return empty
-    d = df.tail(lookback + 1).reset_index(drop=True)
+    d = (df.sort_values("Time").drop_duplicates("Time", keep="last")
+         .tail(lookback + 1).reset_index(drop=True))
     prior, last = d.iloc[:-1], d.iloc[-1]
     highs = prior["High"].astype(float).to_numpy()
     lows = prior["Low"].astype(float).to_numpy()
@@ -1262,12 +1330,14 @@ def _liquidity_levels_and_sweeps(df, lookback=30, timeframe_minutes=15):
         if lows[i] <= lows[i-1] and lows[i] < lows[i+1]:
             swing_lows.append((i, lows[i]))
     if swing_highs:
-        buy_idx, buy_liq = max(swing_highs, key=lambda item: item[1])
+        # Latest confirmed pivot, not the highest price among older pivots.
+        buy_idx, buy_liq = max(swing_highs, key=lambda item: item[0])
     else:
         buy_idx = int(np.argmax(highs))
         buy_liq = float(highs[buy_idx])
     if swing_lows:
-        sell_idx, sell_liq = min(swing_lows, key=lambda item: item[1])
+        # Latest confirmed pivot, not the lowest price among older pivots.
+        sell_idx, sell_liq = max(swing_lows, key=lambda item: item[0])
     else:
         sell_idx = int(np.argmin(lows))
         sell_liq = float(lows[sell_idx])
@@ -1278,7 +1348,10 @@ def _liquidity_levels_and_sweeps(df, lookback=30, timeframe_minutes=15):
     opn = _safe_num(last["Open"])
     span = max(high-low, 1e-9)
     upper_wick, lower_wick = high-max(opn, close_now), min(opn, close_now)-low
-    vol_avg = _safe_num(prior["Volume"].tail(20).mean(), 0.0)
+    rolling_avg = _safe_num(prior["Volume"].tail(20).mean(), 0.0)
+    vol_avg = _same_slot_volume_baseline(
+        df, timeframe_minutes=timeframe_minutes, fallback_avg=rolling_avg, min_observations=3
+    )
     rvol = _safe_num(last["Volume"] / vol_avg, 0.0) if vol_avg > 0 else 0.0
     candle_volume = _safe_num(last["Volume"], 0.0)
     candle_direction = "BUY" if close_now > opn else "SELL" if close_now < opn else "NEUTRAL"
@@ -1325,7 +1398,7 @@ def _liquidity_levels_and_sweeps(df, lookback=30, timeframe_minutes=15):
         "Downside Sweep Time (IST)": trigger_time if downside else None,
         "Liquidity Sweep Detail": detail,
         "Candle Volume": round(candle_volume, 2),
-        "Average Volume 20": round(vol_avg, 2) if vol_avg > 0 else None,
+        "Same-slot Avg Volume": round(vol_avg, 2) if vol_avg > 0 else None,
         "RVOL": round(rvol, 2),
         "Volume Signal": volume_signal,
         "Candle Direction": candle_direction,
@@ -1347,7 +1420,7 @@ def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=
         "Pine 15M Buy-side Swept": "NO", "Pine 15M Sell-side Swept": "NO",
         "Pine 15M Buy-side Sweep Time (IST)": None, "Pine 15M Sell-side Sweep Time (IST)": None,
         "Pine 15M Sweep Detail": "NO DATA", "Pine 15M Signal Status": "NO DATA",
-        "Pine 15M Candle Volume": None, "Pine 15M Average Volume 20": None,
+        "Pine 15M Candle Volume": None, "Pine 15M Same-slot Avg Volume": None,
         "Pine 15M RVOL": None,
     }
     required = {"Time", "Open", "High", "Low", "Close", "Volume"}
@@ -1391,7 +1464,11 @@ def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=
     body = abs(close-opn)
     upper_wick = high-max(opn, close)
     lower_wick = min(opn, close)-low
-    vol_avg = _safe_num(d["Volume"].iloc[-21:-1].mean(), 0.0) if len(d) >= 21 else 0.0
+    rolling_avg = _safe_num(d["Volume"].iloc[-21:-1].mean(), 0.0) if len(d) >= 21 else 0.0
+    vol_avg = _same_slot_volume_baseline(
+        d[["Time", "Volume"]], timeframe_minutes=15,
+        fallback_avg=rolling_avg, min_observations=3,
+    ) if len(d) >= 21 else 0.0
     candle_vol = _safe_num(last["Volume"], 0.0)
     rvol = candle_vol/vol_avg if vol_avg > 0 else 0.0
 
@@ -1437,7 +1514,7 @@ def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=
         "Pine 15M Sweep Detail": detail,
         "Pine 15M Signal Status": "CONFIRMED SWEEP" if (buy_swept or sell_swept) else "LEVEL WATCH",
         "Pine 15M Candle Volume": round(candle_vol, 2),
-        "Pine 15M Average Volume 20": round(vol_avg, 2) if vol_avg > 0 else None,
+        "Pine 15M Same-slot Avg Volume": round(vol_avg, 2) if vol_avg > 0 else None,
         "Pine 15M RVOL": round(rvol, 2),
     }
 
@@ -1521,7 +1598,7 @@ def _render_pine_15m_liquidity_panel():
     st.caption("Level Time = pivot candle; Confirmed Time = candle close after 5 right-hand candles; Sweep Time = actual sweep candle close. A level WATCH is not a BUY/SELL entry.")
 
 
-def _breakout_breakdown_signal(df, lookback=20):
+def _breakout_breakdown_signal(df, lookback=20, timeframe_minutes=5):
     """Require a completed candle close beyond the previous range with participation."""
     empty = {"Breakout Signal": "WAIT", "Breakout Level": None,
              "Breakdown Level": None, "Breakout Reason": "Insufficient completed candles"}
@@ -1540,7 +1617,13 @@ def _breakout_breakdown_signal(df, lookback=20):
     span = max(h-l, 1e-9)
     body = abs(c-o)/span
     close_loc = (c-l)/span
-    avg_vol = _safe_num(base["Volume"].tail(20).mean(), 0.0)
+    rolling_avg = _safe_num(base["Volume"].tail(20).mean(), 0.0)
+    baseline_frame = (df[[c for c in ("Time", "Volume") if c in df.columns]].copy()
+                      if isinstance(df, pd.DataFrame) else d[["Volume"]].copy())
+    avg_vol = _same_slot_volume_baseline(
+        baseline_frame, timeframe_minutes=timeframe_minutes,
+        fallback_avg=rolling_avg, min_observations=3,
+    ) if "Time" in baseline_frame.columns else rolling_avg
     rvol = _safe_num(last["Volume"]/avg_vol, 0.0) if avg_vol > 0 else 0.0
     if c > resistance and c > o and body >= .55 and close_loc >= .75 and rvol >= 1.5:
         sig, reason = "BREAKOUT", f"Completed close above swing resistance {resistance:.2f}; body {body:.0%}; RVOL {rvol:.2f}x"
@@ -1554,7 +1637,10 @@ def _breakout_breakdown_signal(df, lookback=20):
 
 def _multi_tf_breakout(frames):
     """A single timeframe trigger is provisional; require 2/3 aligned TFs for confirmation."""
-    checks = {tf: _breakout_breakdown_signal(frames.get(tf, pd.DataFrame())) for tf in TIMEFRAMES}
+    tf_minutes = {"5M": 5, "15M": 15, "1H": 60}
+    checks = {tf: _breakout_breakdown_signal(
+        frames.get(tf, pd.DataFrame()), timeframe_minutes=tf_minutes[tf]
+    ) for tf in TIMEFRAMES}
     ups = sum(v["Breakout Signal"] == "BREAKOUT" for v in checks.values())
     dns = sum(v["Breakout Signal"] == "BREAKDOWN" for v in checks.values())
     if ups >= 2 and dns == 0:
@@ -1693,22 +1779,11 @@ def _run_17_agents(df, timeframe=None):
     ema9, ema21, ema50 = (c.ewm(span=p, adjust=False).mean() for p in (9, 21, 50))
     rsi = _rsi(c)
     avg_vol = _safe_num(v.shift(1).rolling(20, min_periods=10).mean().iloc[-1])
-    if str(timeframe).upper() == "1H" and "Time" in d.columns:
-        try:
-            times = pd.to_datetime(d["Time"], errors="coerce")
-            latest = times.iloc[-1]
-            same_slot = (
-                (times.dt.hour == latest.hour) &
-                (times.dt.minute == latest.minute) &
-                (times.dt.date < latest.date())
-            )
-            slot_volumes = pd.to_numeric(v[same_slot], errors="coerce").dropna().tail(10)
-            # Require several historical same-slot observations; otherwise use the
-            # ordinary rolling baseline rather than a noisy one-day comparison.
-            if len(slot_volumes) >= 3:
-                avg_vol = _safe_num(slot_volumes.mean(), avg_vol)
-        except Exception:
-            pass
+    timeframe_minutes = {"5M": 5, "15M": 15, "1H": 60}.get(str(timeframe).upper(), 5)
+    if "Time" in d.columns:
+        avg_vol = _same_slot_volume_baseline(
+            d, timeframe_minutes=timeframe_minutes, fallback_avg=avg_vol, min_observations=3
+        )
     rvol = _safe_num(v.iloc[-1] / avg_vol) if avg_vol > 0 else 0.0
     result = {}
 
@@ -2871,31 +2946,23 @@ def _amd_stage_analysis(frame_5m, frame_15m=None):
 
 
 def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
-    """Use 1H swing liquidity as context and completed 5M candles as the trigger.
+    """Match a recent completed 5M sweep candle to its next 5M confirmation.
 
-    BUY: a completed 5M candle sweeps/reclaims 1H sell-side liquidity; the next
-    completed 5M candle closes above the sweep candle high with bullish body and
-    RVOL >= rvol_min. SELL is the mirrored buy-side sweep/rejection.
-    A touch or sweep alone never becomes a confirmed entry.
+    Search the latest four completed 5M candles, newest pair first. The pair
+    must be adjacent, same-session bars. This lets a delayed batch scan catch
+    a still-fresh setup without treating an old sweep as a new signal.
     """
     out = {
         "1H→5M Liquidity Setup": "WAIT — INSUFFICIENT DATA",
-        "1H→5M Signal": "WAIT",
-        "1H→5M Early Signal": "WAIT",
-        "1H→5M Early Signal Time (IST)": None,
-        "1H→5M Early Sweep Side": None,
+        "1H→5M Signal": "WAIT", "1H→5M Early Signal": "WAIT",
+        "1H→5M Early Signal Time (IST)": None, "1H→5M Early Sweep Side": None,
         "1H→5M Confirmation": "NOT CONFIRMED",
-        "1H→5M Buy-side Level": None,
-        "1H→5M Sell-side Level": None,
-        "1H→5M Buy-side Level Time (IST)": None,
-        "1H→5M Sell-side Level Time (IST)": None,
+        "1H→5M Buy-side Level": None, "1H→5M Sell-side Level": None,
+        "1H→5M Buy-side Level Time (IST)": None, "1H→5M Sell-side Level Time (IST)": None,
         "1H→5M Liquidity Level Time (IST)": None,
-        "1H→5M Sweep Candle Time (IST)": None,
-        "1H→5M Confirm Candle Time (IST)": None,
-        "1H→5M Confirm RVOL": None,
-        "1H→5M Confirm Open": None,
-        "1H→5M Confirm High": None,
-        "1H→5M Confirm Low": None,
+        "1H→5M Sweep Candle Time (IST)": None, "1H→5M Confirm Candle Time (IST)": None,
+        "1H→5M Confirm RVOL": None, "1H→5M Confirm Open": None,
+        "1H→5M Confirm High": None, "1H→5M Confirm Low": None,
         "1H→5M Confirm Close": None,
         "1H→5M Reason": "Need 1H liquidity levels and at least 21 completed 5M candles",
     }
@@ -2906,28 +2973,9 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
         if not required.issubset(frame_5m.columns) or not required.issubset(frame_1h.columns):
             return out
         f5 = frame_5m.sort_values("Time").drop_duplicates("Time", keep="last").copy()
-        f5 = f5.dropna(subset=["Time", "Open", "High", "Low", "Close", "Volume"])
+        f5 = f5.dropna(subset=["Time", "Open", "High", "Low", "Close", "Volume"]).reset_index(drop=True)
         f1 = frame_1h.sort_values("Time").drop_duplicates("Time", keep="last").copy()
         if len(f5) < 21 or len(f1) < 31:
-            return out
-        # The sweep and confirmation must be adjacent completed 5M candles
-        # from the same trading session. Never bridge an overnight/data gap.
-        try:
-            t_prev = pd.Timestamp(f5["Time"].iloc[-2])
-            t_cur = pd.Timestamp(f5["Time"].iloc[-1])
-            if t_prev.tzinfo is None:
-                t_prev = t_prev.tz_localize(IST)
-            else:
-                t_prev = t_prev.tz_convert(IST)
-            if t_cur.tzinfo is None:
-                t_cur = t_cur.tz_localize(IST)
-            else:
-                t_cur = t_cur.tz_convert(IST)
-            if (t_cur - t_prev) != pd.Timedelta(minutes=5) or t_cur.date() != t_prev.date():
-                out["1H→5M Reason"] = "Latest 5M candles are not consecutive within the same session; confirmation blocked"
-                return out
-        except Exception:
-            out["1H→5M Reason"] = "Could not validate consecutive 5M candle timestamps; confirmation blocked"
             return out
         levels = _liquidity_levels_and_sweeps(f1, lookback=30, timeframe_minutes=60)
         buy_level = _safe_num(levels.get("Buy-side Liquidity"), np.nan)
@@ -2940,100 +2988,124 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
             out["1H→5M Reason"] = "No valid 1H liquidity levels"
             return out
 
-        prev, cur = f5.iloc[-2].to_dict(), f5.iloc[-1].to_dict()
-        for key in ("Open", "High", "Low", "Close", "Volume"):
-            prev[key] = _safe_num(prev.get(key), np.nan)
-            cur[key] = _safe_num(cur.get(key), np.nan)
-        vals = [prev["Open"], prev["High"], prev["Low"], prev["Close"],
-                cur["Open"], cur["High"], cur["Low"], cur["Close"],
-                prev["Volume"], cur["Volume"]]
-        if not all(np.isfinite(float(v)) for v in vals):
-            out["1H→5M Reason"] = "Invalid OHLCV in latest completed 5M candles"
-            return out
-        avg_vol = _safe_num(f5["Volume"].iloc[-21:-1].mean(), 0.0)
-        rvol = float(cur["Volume"] / avg_vol) if avg_vol > 0 else 0.0
-        out["1H→5M Confirm RVOL"] = round(rvol, 2)
-        out["1H→5M Confirm Open"] = round(float(cur["Open"]), 2)
-        out["1H→5M Confirm High"] = round(float(cur["High"]), 2)
-        out["1H→5M Confirm Low"] = round(float(cur["Low"]), 2)
-        out["1H→5M Confirm Close"] = round(float(cur["Close"]), 2)
-        def close_time(row):
+        def _stamp(row):
             try:
                 ts = pd.Timestamp(row["Time"])
                 ts = ts.tz_localize(IST) if ts.tzinfo is None else ts.tz_convert(IST)
-                return (ts + pd.Timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S IST")
+                return ts
             except Exception:
                 return None
 
-        buy_sweep = (np.isfinite(sell_level) and float(prev["Low"]) < sell_level
-                     and float(prev["Close"]) > sell_level
-                     and float(prev["Close"]) > float(prev["Open"]))
-        sell_sweep = (np.isfinite(buy_level) and float(prev["High"]) > buy_level
-                      and float(prev["Close"]) < buy_level
-                      and float(prev["Close"]) < float(prev["Open"]))
-        if buy_sweep and sell_sweep:
-            out["1H→5M Sweep Candle Time (IST)"] = close_time(prev)
-            out["1H→5M Liquidity Setup"] = "BOTH-SIDE SWEEP — WAIT"
-            out["1H→5M Reason"] = "Both 1H liquidity sides were swept in the prior 5M candle; no directional signal"
-            return out
-        if buy_sweep:
-            out["1H→5M Liquidity Level Time (IST)"] = levels.get("Sell-side Liquidity Time (IST)")
-            out["1H→5M Sweep Candle Time (IST)"] = close_time(prev)
-            out["1H→5M Early Signal"] = "EARLY BUY — SELL-SIDE SWEPT"
-            out["1H→5M Early Signal Time (IST)"] = close_time(prev)
-            out["1H→5M Early Sweep Side"] = "SELL-SIDE"
-            out["1H→5M Liquidity Setup"] = "1H SELL-SIDE SWEPT — WAIT 5M CONFIRM"
-            if float(cur["Close"]) > float(prev["High"]) and float(cur["Close"]) > float(cur["Open"]) and rvol >= rvol_min:
-                out["1H→5M Signal"] = "BUY"
-                out["1H→5M Confirmation"] = "CONFIRMED"
-                out["1H→5M Confirm Candle Time (IST)"] = _last_candle_close_time(f5, 5)
-                out["1H→5M Liquidity Setup"] = "BUY — 1H SELL-SIDE SWEEP + 5M CONFIRM"
-                out["1H→5M Reason"] = f"Prior 5M candle swept/reclaimed 1H sell-side level; latest completed 5M closed above sweep high, bullish body, RVOL {rvol:.2f}x"
-            else:
-                out["1H→5M Reason"] = f"1H sell-side sweep seen; wait for 5M close above {float(prev['High']):.2f}, bullish body and RVOL ≥ {rvol_min:.1f}x (now {rvol:.2f}x)"
-            return out
-        if sell_sweep:
-            out["1H→5M Liquidity Level Time (IST)"] = levels.get("Buy-side Liquidity Time (IST)")
-            out["1H→5M Sweep Candle Time (IST)"] = close_time(prev)
-            out["1H→5M Early Signal"] = "EARLY SELL — BUY-SIDE SWEPT"
-            out["1H→5M Early Signal Time (IST)"] = close_time(prev)
-            out["1H→5M Early Sweep Side"] = "BUY-SIDE"
-            out["1H→5M Liquidity Setup"] = "1H BUY-SIDE SWEPT — WAIT 5M CONFIRM"
-            if float(cur["Close"]) < float(prev["Low"]) and float(cur["Close"]) < float(cur["Open"]) and rvol >= rvol_min:
-                out["1H→5M Signal"] = "SELL"
-                out["1H→5M Confirmation"] = "CONFIRMED"
-                out["1H→5M Confirm Candle Time (IST)"] = _last_candle_close_time(f5, 5)
-                out["1H→5M Liquidity Setup"] = "SELL — 1H BUY-SIDE SWEEP + 5M CONFIRM"
-                out["1H→5M Reason"] = f"Prior 5M candle swept/rejected 1H buy-side level; latest completed 5M closed below sweep low, bearish body, RVOL {rvol:.2f}x"
-            else:
-                out["1H→5M Reason"] = f"1H buy-side sweep seen; wait for 5M close below {float(prev['Low']):.2f}, bearish body and RVOL ≥ {rvol_min:.1f}x (now {rvol:.2f}x)"
-            return out
+        def _close_text(row):
+            ts = _stamp(row)
+            return (ts + pd.Timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S IST") if ts is not None else None
 
-        # If the most recent completed candle itself is the sweep, explicitly wait
-        # for the next completed 5M candle rather than prematurely calling entry.
-        cur_buy_sweep = (np.isfinite(sell_level) and float(cur["Low"]) < sell_level
-                         and float(cur["Close"]) > sell_level and float(cur["Close"]) > float(cur["Open"]))
-        cur_sell_sweep = (np.isfinite(buy_level) and float(cur["High"]) > buy_level
-                          and float(cur["Close"]) < buy_level and float(cur["Close"]) < float(cur["Open"]))
-        if cur_buy_sweep:
-            out["1H→5M Liquidity Level Time (IST)"] = levels.get("Sell-side Liquidity Time (IST)")
-            out["1H→5M Sweep Candle Time (IST)"] = close_time(cur)
-            out["1H→5M Early Signal"] = "EARLY BUY — SELL-SIDE SWEPT"
-            out["1H→5M Early Signal Time (IST)"] = close_time(cur)
-            out["1H→5M Early Sweep Side"] = "SELL-SIDE"
-            out["1H→5M Liquidity Setup"] = "1H SELL-SIDE SWEPT — EARLY BUY NOW; 5M CONFIRM NEXT"
-            out["1H→5M Reason"] = "Latest completed 5M candle swept/reclaimed 1H sell-side liquidity. Early signal is timestamped at this candle close; next completed 5M candle is separate confirmation."
-        elif cur_sell_sweep:
-            out["1H→5M Liquidity Level Time (IST)"] = levels.get("Buy-side Liquidity Time (IST)")
-            out["1H→5M Sweep Candle Time (IST)"] = close_time(cur)
-            out["1H→5M Early Signal"] = "EARLY SELL — BUY-SIDE SWEPT"
-            out["1H→5M Early Signal Time (IST)"] = close_time(cur)
-            out["1H→5M Early Sweep Side"] = "BUY-SIDE"
-            out["1H→5M Liquidity Setup"] = "1H BUY-SIDE SWEPT — EARLY SELL NOW; 5M CONFIRM NEXT"
-            out["1H→5M Reason"] = "Latest completed 5M candle swept/rejected 1H buy-side liquidity. Early signal is timestamped at this candle close; next completed 5M candle is separate confirmation."
+        # Newest completed confirmation pair first; at most the latest four
+        # bars are examined, allowing a 15-minute scan delay to recover a setup.
+        first_confirm = len(f5) - 1
+        last_confirm = max(1, len(f5) - 4)
+        recent_sweep = None
+        for confirm_idx in range(first_confirm, last_confirm - 1, -1):
+            sweep_idx = confirm_idx - 1
+            sweep_row = f5.iloc[sweep_idx]
+            confirm_row = f5.iloc[confirm_idx]
+            sweep_ts, confirm_ts = _stamp(sweep_row), _stamp(confirm_row)
+            if (sweep_ts is None or confirm_ts is None
+                    or confirm_ts - sweep_ts != pd.Timedelta(minutes=5)
+                    or confirm_ts.date() != sweep_ts.date()):
+                continue
+            sweep = {k: _safe_num(sweep_row.get(k), np.nan) for k in ("Open", "High", "Low", "Close", "Volume")}
+            cur = {k: _safe_num(confirm_row.get(k), np.nan) for k in ("Open", "High", "Low", "Close", "Volume")}
+            if not all(np.isfinite(v) for v in list(sweep.values()) + list(cur.values())):
+                continue
+            buy_sweep = (np.isfinite(sell_level) and sweep["Low"] < sell_level
+                         and sweep["Close"] > sell_level and sweep["Close"] > sweep["Open"])
+            sell_sweep = (np.isfinite(buy_level) and sweep["High"] > buy_level
+                          and sweep["Close"] < buy_level and sweep["Close"] < sweep["Open"])
+            if buy_sweep and sell_sweep:
+                if recent_sweep is None:
+                    recent_sweep = ("BOTH", sweep_row, None, 0.0)
+                break
+            if not (buy_sweep or sell_sweep):
+                continue
+            rolling = _safe_num(f5["Volume"].iloc[max(0, confirm_idx-20):confirm_idx].mean(), 0.0)
+            confirm_history = f5.iloc[:confirm_idx+1][["Time", "Volume"]]
+            avg_vol = _same_slot_volume_baseline(
+                confirm_history, 5, fallback_avg=rolling, min_observations=3
+            )
+            rvol = cur["Volume"] / avg_vol if avg_vol > 0 else 0.0
+            side = "SELL-SIDE" if buy_sweep else "BUY-SIDE"
+            direction = "BUY" if buy_sweep else "SELL"
+            if recent_sweep is None:
+                recent_sweep = (side, sweep_row, confirm_row, rvol)
+            confirmed = (
+                cur["Close"] > sweep["High"] and cur["Close"] > cur["Open"]
+                if direction == "BUY" else
+                cur["Close"] < sweep["Low"] and cur["Close"] < cur["Open"]
+            ) and rvol >= rvol_min
+            if confirmed:
+                out["1H→5M Signal"] = direction
+                out["1H→5M Confirmation"] = "CONFIRMED"
+                out["1H→5M Liquidity Setup"] = f"{direction} — 1H {side} SWEEP + 5M CONFIRM"
+                out["1H→5M Liquidity Level Time (IST)"] = (
+                    levels.get("Sell-side Liquidity Time (IST)") if direction == "BUY"
+                    else levels.get("Buy-side Liquidity Time (IST)")
+                )
+                out["1H→5M Sweep Candle Time (IST)"] = _close_text(sweep_row)
+                out["1H→5M Confirm Candle Time (IST)"] = _close_text(confirm_row)
+                out["1H→5M Confirm RVOL"] = round(float(rvol), 2)
+                for field in ("Open", "High", "Low", "Close"):
+                    out[f"1H→5M Confirm {field}"] = round(float(cur[field]), 2)
+                out["1H→5M Reason"] = (
+                    f"Recent 5M {side.lower()} sweep followed by completed {direction} confirmation; "
+                    f"same-slot RVOL {rvol:.2f}x (minimum {rvol_min:.1f}x)"
+                )
+                return out
+            # The newest detected sweep has priority. Do not fall back to an
+            # older setup if this more recent sweep did not confirm.
+            break
+
+        # If the latest completed candle itself is a sweep, expose the early
+        # watch; it is not promoted to a confirmed entry until the next bar.
+        latest = f5.iloc[-1]
+        latest_vals = {k: _safe_num(latest.get(k), np.nan) for k in ("Open", "High", "Low", "Close")}
+        cur_buy_sweep = (np.isfinite(sell_level) and latest_vals["Low"] < sell_level
+                         and latest_vals["Close"] > sell_level and latest_vals["Close"] > latest_vals["Open"])
+        cur_sell_sweep = (np.isfinite(buy_level) and latest_vals["High"] > buy_level
+                          and latest_vals["Close"] < buy_level and latest_vals["Close"] < latest_vals["Open"])
+        if cur_buy_sweep or cur_sell_sweep:
+            direction = "BUY" if cur_buy_sweep else "SELL"
+            side = "SELL-SIDE" if cur_buy_sweep else "BUY-SIDE"
+            level_time = levels.get("Sell-side Liquidity Time (IST)") if cur_buy_sweep else levels.get("Buy-side Liquidity Time (IST)")
+            early = f"EARLY {direction} — {side} SWEPT"
+            out["1H→5M Early Signal"] = early
+            out["1H→5M Early Signal Time (IST)"] = _close_text(latest)
+            out["1H→5M Early Sweep Side"] = side
+            out["1H→5M Liquidity Level Time (IST)"] = level_time
+            out["1H→5M Sweep Candle Time (IST)"] = _close_text(latest)
+            out["1H→5M Liquidity Setup"] = f"1H {side} SWEPT — EARLY {direction}; WAIT NEXT 5M CONFIRM"
+            out["1H→5M Reason"] = "Latest completed 5M candle swept/reclaimed the 1H level; next completed 5M candle is required for confirmation."
+        elif recent_sweep is not None:
+            side, sweep_row, _, rvol = recent_sweep
+            if side == "BOTH":
+                out["1H→5M Liquidity Setup"] = "BOTH-SIDE SWEEP — WAIT"
+                out["1H→5M Reason"] = "Both 1H liquidity sides swept in a recent 5M candle; no directional signal."
+            else:
+                direction = "BUY" if side == "SELL-SIDE" else "SELL"
+                out["1H→5M Early Signal"] = f"EARLY {direction} — {side} SWEPT"
+                out["1H→5M Early Signal Time (IST)"] = _close_text(sweep_row)
+                out["1H→5M Early Sweep Side"] = side
+                out["1H→5M Sweep Candle Time (IST)"] = _close_text(sweep_row)
+                out["1H→5M Liquidity Level Time (IST)"] = (
+                    levels.get("Sell-side Liquidity Time (IST)") if direction == "BUY"
+                    else levels.get("Buy-side Liquidity Time (IST)")
+                )
+                out["1H→5M Liquidity Setup"] = f"1H {side} SWEPT — WAIT FOR 5M CONFIRM"
+                out["1H→5M Confirm RVOL"] = round(float(rvol), 2)
+                out["1H→5M Reason"] = "A recent sweep was found in the latest four completed 5M bars, but its next-bar confirmation conditions are not satisfied."
         else:
             out["1H→5M Liquidity Setup"] = "NO FRESH 1H SWEEP"
-            out["1H→5M Reason"] = "No fresh 5M sweep/reclaim of the current 1H liquidity levels"
+            out["1H→5M Reason"] = "No 1H liquidity sweep was found in the latest four completed 5M bars."
         return out
     except Exception as exc:
         out["1H→5M Liquidity Setup"] = "WAIT — CALCULATION ERROR"
@@ -3414,8 +3486,18 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         entry_price = float(analyses["15M"]["close"])
         stop_loss = entry_price + (1.5 * atr_15m)
 
+    # A FINAL BUY/SELL without a valid 15M ATR has no defined risk and must
+    # not enter the trade ledger. Keep the row visible as WAIT with a reason.
+    risk_gate_reason = None
+    if final_signal in ("BUY", "SELL") and (entry_price is None or stop_loss is None or not atr_15m):
+        risk_gate_reason = "FINAL ENTRY BLOCKED — 15M ATR / STOP LOSS UNAVAILABLE"
+        final_signal = "WAIT"
+        entry_price = None
+        stop_loss = None
+
     row = {
         "Symbol": symbol, "Yahoo Symbol": yahoo_symbol, "Final Signal": final_signal,
+        "Signal Risk Gate": risk_gate_reason or "PASS",
         "Signal Time (IST)": signal_time,
         "5M Candle Close (IST)": candle_close_5m,
         "5M Candle High": _safe_num(frame_5m["High"].iloc[-1], np.nan) if isinstance(frame_5m, pd.DataFrame) and not frame_5m.empty else None,
@@ -3497,6 +3579,7 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         for key, value in liquidity.items():
             row[f"{tf} {key}"] = value
     # 1H defines the liquidity context; completed 5M candles provide the entry confirmation.
+    # Entry confirmation keeps its separate 2x RVOL rule; the live volume board uses 5x.
     liq_confirmation = _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0)
     if quality["status"] != "PASS":
         liq_confirmation["1H→5M Signal"] = "WAIT"
@@ -3597,9 +3680,15 @@ def _make_result_row(symbol, yahoo_symbol, payload):
     liq_confirmation = str(
         row.get("1H→5M Confirmation", "NOT CONFIRMED") or "NOT CONFIRMED"
     ).strip().upper()
+    one_hour_direction = str(row.get("1H", "WAIT") or "WAIT").strip().upper()
     data_quality_ok = str(row.get("Data Quality", "FAIL") or "FAIL").strip().upper() == "PASS"
+    one_hour_opposes = (
+        (liq_signal == "BUY" and one_hour_direction == "SELL")
+        or (liq_signal == "SELL" and one_hour_direction == "BUY")
+    )
 
-    if data_quality_ok and liq_confirmation == "CONFIRMED" and liq_signal in ("BUY", "SELL"):
+    if (data_quality_ok and liq_confirmation == "CONFIRMED"
+            and liq_signal in ("BUY", "SELL") and not one_hour_opposes):
         # Use the completed confirmation candle close as the entry reference.
         confirmed_close = _safe_num(row.get("1H→5M Confirm Close"), np.nan)
         atr_for_risk = _safe_num(row.get("15M ATR"), np.nan)
@@ -3632,15 +3721,21 @@ def _make_result_row(symbol, yahoo_symbol, payload):
             row["Action Signal"] = "NO DATA — " + str(row.get("Data Quality Reason", "DATA QUALITY FAIL"))
         else:
             row["Final Signal"] = "WAIT"
-            # Preserve informative agent labels (PRE-BIG, SWEEP, BREAKOUT,
-            # IMPULSE/WATCH) without promoting them to executable entries.
-            keep_prefixes = ("PRE-BIG", "SWEEP", "BREAKOUT", "BREAKDOWN", "FALSE", "BIG IMPULSE", "IMPULSE", "WATCH", "EXTENDED", "BUY CONFIRMED", "SELL CONFIRMED")
-            if legacy_action_signal and legacy_action_signal.upper().startswith(keep_prefixes):
-                row["Action Signal"] = legacy_action_signal
-            elif legacy_final_signal.startswith(("PRE-BIG", "SWEEP", "BREAKOUT", "BREAKDOWN")):
-                row["Action Signal"] = legacy_final_signal
+            # Keep agent labels informational. Never preserve BUY CONFIRMED /
+            # SELL CONFIRMED as Action Signal when the strict 1H→5M gate fails.
+            if one_hour_opposes:
+                row["Action Signal"] = (
+                    f"WAIT — 1H {one_hour_direction} TREND OPPOSES {liq_signal} LIQUIDITY SETUP"
+                )
             else:
-                row["Action Signal"] = "WAIT — 1H LIQUIDITY SWEEP + NEXT COMPLETED 5M CONFIRMATION REQUIRED"
+                keep_prefixes = ("PRE-BIG", "SWEEP", "BREAKOUT", "BREAKDOWN", "FALSE",
+                                 "BIG IMPULSE", "IMPULSE", "WATCH", "EXTENDED")
+                if legacy_action_signal and legacy_action_signal.upper().startswith(keep_prefixes):
+                    row["Action Signal"] = legacy_action_signal
+                elif legacy_final_signal.startswith(("PRE-BIG", "SWEEP", "BREAKOUT", "BREAKDOWN")):
+                    row["Action Signal"] = legacy_final_signal
+                else:
+                    row["Action Signal"] = "WAIT — 1H LIQUIDITY SWEEP + NEXT COMPLETED 5M CONFIRMATION REQUIRED"
         row["Entry Price"] = None
         row["Stop Loss"] = None
         row["Target Price"] = None
@@ -4543,7 +4638,10 @@ def _build_excel(result, stamp):
         with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
             result.to_excel(writer, index=False, sheet_name="AI Scanner")
             sig = result.get("Action Signal", pd.Series(dtype=str)).fillna("WAIT").astype(str).str.upper()
-            cnt = lambda prefix: int(sig.str.startswith(prefix).sum())
+            final_sig = result.get("Final Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str).str.upper()
+            # BUY/SELL dashboard totals must be strict Final Signal counts;
+            # WATCH/agent Action Signal labels must not inflate trade totals.
+            cnt = lambda prefix: int((final_sig == prefix).sum()) if prefix in ("BUY", "SELL") else int(sig.str.startswith(prefix).sum())
             dash_rows = [
                 ["NSE AI PRO V18 — ADVANCED BIG MOVEMENT DASHBOARD", ""],
                 ["Generated (IST)", stamp.strftime("%Y-%m-%d %H:%M:%S IST")],
@@ -4587,7 +4685,7 @@ def _build_excel(result, stamp):
 
             final_col = result.get("Final Signal", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()
             action_col = result.get("Action Signal", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()
-            _write_filtered_sheet("BUY_SELL", result[final_col.str.contains(r"^(?:BUY|SELL)", regex=True) | action_col.str.contains(r"^(?:BUY|SELL)", regex=True)])
+            _write_filtered_sheet("BUY_SELL", result[final_col.isin(["BUY", "SELL"])])
             pre_mask = result.get("PRE-BIG Status", pd.Series("", index=result.index)).fillna("").astype(str).str.contains("PRE-BIG|BREAKOUT CONFIRMED|BREAKDOWN CONFIRMED", case=False, regex=True)
             _write_filtered_sheet("PRE_BIG", result[pre_mask])
             amd = result.get("AMD Stage", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()
@@ -4823,7 +4921,7 @@ def _load_latest_prescan_to_local_job(universe, batch_size=50, period="59d"):
 # Then apply the 4 small edits listed in the chat reply.
 # =====================================================================
 
-BIG_VOL_RVOL_MIN = 2.0        # alert threshold: >=2x prior 20 completed candles
+BIG_VOL_RVOL_MIN = 5.0        # live volume alert threshold: >=5x prior 20 completed candles
 LIQ_NEAR_PCT = 0.5            # "near liquidity" = within 0.5% of the level
 BIG_MOVE_MIN_SCORE = 50       # minimum screening score to cache a big-move stock
 
@@ -4972,7 +5070,11 @@ def _extra_formulas(frame_5m, row=None):
         # 5) Volume z-score + RVOL against the previous 20 candles
         base = v.iloc[-21:-1]
         mu, sig = float(base.mean()), float(base.std(ddof=0))
-        rvol = float(v.iloc[-1]) / mu if mu > 0 else 0.0
+        same_slot_avg = _same_slot_volume_baseline(
+            d[["Time", "Volume"]], timeframe_minutes=5,
+            fallback_avg=mu, min_observations=3,
+        )
+        rvol = float(v.iloc[-1]) / same_slot_avg if same_slot_avg > 0 else 0.0
         vz = (float(v.iloc[-1]) - mu) / sig if sig > 0 else 0.0
 
         # 6) Turnover (INR crore)
@@ -5000,9 +5102,9 @@ def _extra_formulas(frame_5m, row=None):
 
         # 9) Big-volume class (candle direction decides the side)
         side = "BUY" if c.iloc[-1] > o.iloc[-1] else "SELL" if c.iloc[-1] < o.iloc[-1] else "WAIT"
-        if rvol >= 3.0:
+        if rvol >= 8.0:
             vclass = "EXTREME VOLUME"
-        elif rvol >= 2.0:
+        elif rvol >= 5.0:
             vclass = "BIG VOLUME"
         elif rvol >= 1.5:
             vclass = "RISING VOLUME"
@@ -5078,10 +5180,10 @@ def _extra_formulas(frame_5m, row=None):
 # and pure breakouts could never be saved.
 # ---------------------------------------------------------------------
 def _capture_signal_events(result, reference_time=None):
+    """Persist only strict-gate Final BUY/SELL trades; early sweeps are WATCH-only."""
     if not isinstance(result, pd.DataFrame) or result.empty:
         return 0
     now_text = datetime.now(IST).isoformat(timespec="seconds")
-    actionable = {"BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL"}
     rows = []
     early_watch_rows = []
     for _, row in result.iterrows():
@@ -5090,45 +5192,17 @@ def _capture_signal_events(result, reference_time=None):
         symbol = str(row.get("Symbol", "")).strip()
         if not symbol:
             continue
+
         final_signal = str(row.get("Final Signal", "WAIT") or "WAIT").strip().upper()
-        breakout = str(row.get("Breakout Signal", "WAIT") or "WAIT").strip().upper()
-        multi = str(row.get("Multi-TF Breakout", "WAIT") or "WAIT").strip().upper()
-        advanced = str(row.get("Advanced Big Move", "") or "").strip().upper()
-        signal_type, direction = None, None
-        if final_signal in actionable:
-            direction = "UP" if "BUY" in final_signal else "DOWN"
-            # Ignore an opposite breakout only when the multi-timeframe layer
-            # explicitly confirms it. A provisional range break must not cancel
-            # an otherwise valid 5M + 15M directional signal.
-            opposite_confirmed = (
-                (direction == "UP" and multi == "BREAKDOWN CONFIRMED") or
-                (direction == "DOWN" and multi == "BREAKOUT CONFIRMED") or
-                (direction == "UP" and advanced == "SELL CONFIRMED") or
-                (direction == "DOWN" and advanced == "BUY CONFIRMED")
-            )
-            if opposite_confirmed:
-                continue
-            same_side_confirmed = (
-                (direction == "UP" and breakout == "BREAKOUT" and multi == "BREAKOUT CONFIRMED") or
-                (direction == "DOWN" and breakout == "BREAKDOWN" and multi == "BREAKDOWN CONFIRMED")
-            )
-            if same_side_confirmed:
-                signal_type = f"{final_signal} / CONFIRMED {breakout}"
-            elif advanced in ("BUY CONFIRMED", "SELL CONFIRMED"):
-                signal_type = advanced
-            else:
-                signal_type = final_signal
-        elif advanced in ("BUY CONFIRMED", "SELL CONFIRMED"):
-            signal_type = advanced
-            direction = "UP" if advanced == "BUY CONFIRMED" else "DOWN"
-        elif breakout in ("BREAKOUT", "BREAKDOWN") and multi in ("BREAKOUT CONFIRMED", "BREAKDOWN CONFIRMED"):
-            signal_type = f"CONFIRMED {breakout}"
-            direction = "UP" if breakout == "BREAKOUT" else "DOWN"
-        # Record the early liquidity sweep independently of any later
-        # confirmed/agent signal. It is WATCH-only and never an accuracy trade.
+        liq_signal = str(row.get("1H→5M Signal", "WAIT") or "WAIT").strip().upper()
+        confirmation = str(row.get("1H→5M Confirmation", "NOT CONFIRMED") or "NOT CONFIRMED").strip().upper()
+        one_hour = str(row.get("1H", "WAIT") or "WAIT").strip().upper()
+
+        # Early sweep is retained as a non-trade WATCH event, never ACTIVE/accuracy.
         early_label = str(row.get("1H→5M Early Signal", "WAIT") or "WAIT").strip().upper()
         early_stamp = _as_ist_timestamp(row.get("1H→5M Early Signal Time (IST)"))
-        if early_label.startswith(("EARLY BUY", "EARLY SELL")) and early_stamp is not None and _is_fresh_signal_time(early_stamp, now=reference_time):
+        if (early_label.startswith(("EARLY BUY", "EARLY SELL")) and early_stamp is not None
+                and _is_fresh_signal_time(early_stamp, now=reference_time)):
             early_direction = "UP" if early_label.startswith("EARLY BUY") else "DOWN"
             early_price = _safe_num(row.get("Last Price"), 0.0)
             if early_price > 0:
@@ -5137,33 +5211,44 @@ def _capture_signal_events(result, reference_time=None):
                 early_key = f"{symbol}|{early_type}|{early_text}"
                 early_watch_rows.append((early_key, symbol, str(row.get("Yahoo Symbol", "") or "").strip(),
                     early_type, early_direction, float(early_price), early_text, now_text, now_text))
-        # A false breakout suppresses a trade event, not the independent early-sweep WATCH above.
-        if advanced == "FALSE BREAKOUT RISK":
+
+        # Only Final Signal may create an ACTIVE trade/accuracy record.
+        # Agent labels, breakout flags and PRE-BIG signals are never trade entries.
+        if final_signal not in ("BUY", "SELL"):
             continue
-        if not signal_type:
+        if liq_signal != final_signal or confirmation != "CONFIRMED":
             continue
-        # Confirmed 1H→5M entries are timestamped at the 5M confirmation
-        # candle close, not the older 15M reporting candle close.
-        event_time_value = row.get("1H→5M Confirm Candle Time (IST)") if (
-            final_signal in ("BUY", "SELL") and
-            str(row.get("1H→5M Confirmation", "")).strip().upper() == "CONFIRMED"
-        ) else row.get("Signal Time (IST)")
+        if ((final_signal == "BUY" and one_hour == "SELL")
+                or (final_signal == "SELL" and one_hour == "BUY")):
+            continue
+        if str(row.get("Advanced Big Move", "") or "").strip().upper() == "FALSE BREAKOUT RISK":
+            continue
+
+        event_time_value = row.get("1H→5M Confirm Candle Time (IST)")
         candle_time = _as_ist_timestamp(event_time_value)
         if candle_time is None or not _is_fresh_signal_time(candle_time, now=reference_time):
             continue
         price = _safe_num(row.get("Entry Price"), 0.0)
         if price <= 0:
-            price = _safe_num(row.get("Last Price"), 0.0)
+            price = _safe_num(row.get("1H→5M Confirm Close"), 0.0)
         if price <= 0:
             continue
+        direction = "UP" if final_signal == "BUY" else "DOWN"
+        signal_type = f"FINAL {final_signal} — 1H LIQUIDITY + 5M CONFIRM"
         stop, target = _risk_levels_for_event(row, direction, price)
         yahoo_symbol = str(row.get("Yahoo Symbol", "") or "").strip()
         ctext = candle_time.isoformat(timespec="seconds")
         rows.append((f"{symbol}|{signal_type}|{ctext}", symbol, yahoo_symbol, signal_type, direction,
                      float(price), ctext, now_text, now_text, stop, target))
-    if not rows and not early_watch_rows:
-        return 0
+
     with _memory_connect() as conn:
+        # Historical signal rows lack reliable provenance. Keep only the new
+        # FINAL BUY/SELL namespace ACTIVE; old agent/breakout/sweep rows become WATCH.
+        conn.execute("""UPDATE signal_events
+            SET status='WATCH', outcome='NOT A TRADE', data_status='LEGACY UNGATED'
+            WHERE status='ACTIVE'
+              AND signal_type NOT LIKE 'FINAL BUY%'
+              AND signal_type NOT LIKE 'FINAL SELL%'""")
         rows = _drop_recent_duplicate_events(conn, rows) if rows else []
         before = conn.total_changes
         if rows:
@@ -5173,7 +5258,6 @@ def _capture_signal_events(result, reference_time=None):
              risk_reward,data_status,status,outcome)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,1.5,'WAITING','ACTIVE','PENDING')""", rows)
         if early_watch_rows:
-            # WATCH rows are excluded from ACTIVE price tracking and accuracy stats.
             conn.executemany("""INSERT OR IGNORE INTO signal_events
                 (event_key,symbol,yahoo_symbol,signal_type,direction,signal_price,
                  signal_time_ist,created_at_ist,current_price_time_ist,data_status,status,outcome)
@@ -5201,7 +5285,7 @@ def _capture_volume_expansion_events(result, threshold=BIG_VOL_RVOL_MIN, referen
             rvol = _safe_num(row.get(f"{tf} RVOL"), 0.0)
             direction = str(row.get(f"{tf} Candle Direction", "WAIT")).upper()
             volume = _safe_num(row.get(f"{tf} Candle Volume"), 0.0)
-            average = _safe_num(row.get(f"{tf} Average Volume 20"), 0.0)
+            average = _safe_num(row.get(f"{tf} Same-slot Avg Volume"), 0.0)
             price = _safe_num(row.get("Last Price"), 0.0)
             close_text = row.get(f"{tf} Candle Close (IST)")
             stamp = _as_ist_timestamp(close_text)
@@ -5349,9 +5433,14 @@ def _capture_liquidity_watch(result, reference_time=None):
             continue
         buy_time = row.get("1H Buy-side Liquidity Time (IST)")
         sell_time = row.get("1H Sell-side Liquidity Time (IST)")
-        # Absolute distance means the watch still catches price sitting just beyond a swept level.
-        buy_d = abs((buy - price) / price * 100.0) if np.isfinite(buy) else np.nan
-        sell_d = abs((price - sell) / price * 100.0) if np.isfinite(sell) else np.nan
+        # A level is "near" only while price is still on the approach side.
+        # Once crossed, do not keep showing it as NEAR; show a crossed-level watch.
+        buy_ahead = np.isfinite(buy) and buy > price
+        sell_ahead = np.isfinite(sell) and sell < price
+        buy_d = ((buy - price) / price * 100.0) if buy_ahead else np.nan
+        sell_d = ((price - sell) / price * 100.0) if sell_ahead else np.nan
+        buy_crossed = np.isfinite(buy) and price >= buy
+        sell_crossed = np.isfinite(sell) and price <= sell
 
         state = bias = sweep_tf = sweep_time = None
         # Fresh 1H sweep gets priority, but remains a WATCH state, not an entry signal.
@@ -5366,17 +5455,23 @@ def _capture_liquidity_watch(result, reference_time=None):
                     state, bias, sweep_tf = st_name, st_bias, "1H"
                     sweep_time = candidate.isoformat(timespec="seconds")
 
-        buy_near = np.isfinite(buy_d) and buy_d <= LIQ_NEAR_PCT
-        sell_near = np.isfinite(sell_d) and sell_d <= LIQ_NEAR_PCT
+        buy_near = buy_ahead and np.isfinite(buy_d) and buy_d <= LIQ_NEAR_PCT
+        sell_near = sell_ahead and np.isfinite(sell_d) and sell_d <= LIQ_NEAR_PCT
         if state is None:
             if buy_near and sell_near:
                 state, bias = "NEAR BOTH 1H LIQUIDITY AREAS", "WAIT FOR SWEEP + CONFIRMATION"
             elif buy_near:
-                state, bias = "NEAR 1H BUY-SIDE LIQUIDITY", "ABOVE/BELOW LEVEL — BREAKOUT OR REJECTION WATCH"
+                state, bias = "NEAR 1H BUY-SIDE LIQUIDITY", "APPROACHING BUY-SIDE LEVEL — WAIT FOR BREAK / REJECTION"
             elif sell_near:
-                state, bias = "NEAR 1H SELL-SIDE LIQUIDITY", "ABOVE/BELOW LEVEL — BREAKDOWN OR REVERSAL WATCH"
+                state, bias = "NEAR 1H SELL-SIDE LIQUIDITY", "APPROACHING SELL-SIDE LEVEL — WAIT FOR SWEEP / RECLAIM"
+            elif buy_crossed and sell_crossed:
+                state, bias = "BOTH 1H LIQUIDITY LEVELS CROSSED", "WAIT — LEVEL ORDER / DATA CHECK"
+            elif buy_crossed:
+                state, bias = "BUY-SIDE LEVEL ALREADY CROSSED", "NOT NEAR — WAIT FOR RETEST / CONFIRMATION"
+            elif sell_crossed:
+                state, bias = "SELL-SIDE LEVEL ALREADY CROSSED", "NOT NEAR — WAIT FOR RECLAIM / CONFIRMATION"
             else:
-                state, bias = "1H LEVELS — NOT NEAR", "WAIT — PRICE OUTSIDE 0.5% AREA"
+                state, bias = "1H LEVELS — NOT NEAR", "WAIT — PRICE OUTSIDE 0.5% APPROACH AREA"
         fin = lambda x: float(x) if np.isfinite(x) else None
         rows.append((symbol, price, fin(buy), fin(buy_d), fin(sell), fin(sell_d), state, bias,
                      sweep_tf, sweep_time, _safe_num(row.get("1H RVOL"), 0.0), now_text,
@@ -5464,17 +5559,27 @@ def _refresh_live_liquidity_touches(max_symbols=100):
     _ensure_patch_tables()
     try:
         with _memory_connect() as conn:
-            watch = pd.read_sql_query("""SELECT symbol,buy_level,buy_dist_pct,sell_level,sell_dist_pct
-                FROM liquidity_watch
+            watch = pd.read_sql_query("""SELECT symbol,buy_level,buy_dist_pct,sell_level,
+                sell_dist_pct,state,bias FROM liquidity_watch
                 WHERE buy_level IS NOT NULL OR sell_level IS NOT NULL""", conn)
         if watch.empty:
             return {"checked": 0, "new_events": 0, "error": None, "message": "No saved liquidity levels; run the full scanner once."}
         watch = watch.copy()
-        watch["_near"] = pd.concat([
-            pd.to_numeric(watch.get("buy_dist_pct"), errors="coerce").abs(),
-            pd.to_numeric(watch.get("sell_dist_pct"), errors="coerce").abs()
-        ], axis=1).min(axis=1)
-        watch = watch.sort_values("_near", na_position="last").head(int(max_symbols))
+        _buy_approach = pd.to_numeric(watch.get("buy_dist_pct"), errors="coerce")
+        _sell_approach = pd.to_numeric(watch.get("sell_dist_pct"), errors="coerce")
+        # Keep already-crossed levels in the poll universe (rank 0) so their
+        # stored state cannot remain stale at NEAR after price crosses them.
+        buy_rank = _buy_approach.mask(_buy_approach <= 0, 0.0)
+        sell_rank = _sell_approach.mask(_sell_approach <= 0, 0.0)
+        watch["_near"] = pd.concat([buy_rank, sell_rank], axis=1).min(axis=1)
+        has_distance = _buy_approach.notna() | _sell_approach.notna()
+        watch = watch[has_distance].copy()
+        state_text = watch.get("state", pd.Series("", index=watch.index)).fillna("").astype(str).str.upper()
+        crossed_mask = (_buy_approach.loc[watch.index].le(0) | _sell_approach.loc[watch.index].le(0)
+                        | state_text.str.contains("SWEPT|CROSSED", regex=True))
+        crossed_rows = watch[crossed_mask].sort_values("_near").head(max(1, int(max_symbols)//3))
+        approach_rows = watch[~crossed_mask].sort_values("_near").head(max(0, int(max_symbols)-len(crossed_rows)))
+        watch = pd.concat([crossed_rows, approach_rows]).drop_duplicates("symbol").head(int(max_symbols))
         ticker_to_row = {}
         for _, row in watch.iterrows():
             ticker = _to_yahoo_symbol(str(row.get("symbol", "")))
@@ -5538,12 +5643,34 @@ def _refresh_live_liquidity_touches(max_symbols=100):
                 latest_price = _safe_num(latest_bar.get("Close"), np.nan)
                 buy_level_now = _safe_num(item.get("buy_level"), np.nan)
                 sell_level_now = _safe_num(item.get("sell_level"), np.nan)
-                buy_dist_now = abs((buy_level_now - latest_price) / latest_price * 100.0) if np.isfinite(buy_level_now) and np.isfinite(latest_price) and latest_price > 0 else None
-                sell_dist_now = abs((latest_price - sell_level_now) / latest_price * 100.0) if np.isfinite(sell_level_now) and np.isfinite(latest_price) and latest_price > 0 else None
+                buy_dist_now = ((buy_level_now - latest_price) / latest_price * 100.0) if np.isfinite(buy_level_now) and np.isfinite(latest_price) and latest_price > 0 else None
+                sell_dist_now = ((latest_price - sell_level_now) / latest_price * 100.0) if np.isfinite(sell_level_now) and np.isfinite(latest_price) and latest_price > 0 else None
+                old_state = str(item.get("state") or "").upper()
+                old_bias = str(item.get("bias") or "").upper()
+                buy_crossed_now = np.isfinite(buy_level_now) and np.isfinite(latest_price) and latest_price >= buy_level_now
+                sell_crossed_now = np.isfinite(sell_level_now) and np.isfinite(latest_price) and latest_price <= sell_level_now
+                buy_near_now = buy_dist_now is not None and 0 <= buy_dist_now <= LIQ_NEAR_PCT
+                sell_near_now = sell_dist_now is not None and 0 <= sell_dist_now <= LIQ_NEAR_PCT
+                new_state, new_bias = old_state, old_bias
+                if "SWEPT" not in old_state:
+                    if buy_crossed_now and sell_crossed_now:
+                        new_state, new_bias = "BOTH 1H LIQUIDITY LEVELS CROSSED", "WAIT — LEVEL ORDER / DATA CHECK"
+                    elif buy_crossed_now:
+                        new_state, new_bias = "BUY-SIDE LEVEL ALREADY CROSSED", "NOT NEAR — WAIT FOR RETEST / CONFIRMATION"
+                    elif sell_crossed_now:
+                        new_state, new_bias = "SELL-SIDE LEVEL ALREADY CROSSED", "NOT NEAR — WAIT FOR RECLAIM / CONFIRMATION"
+                    elif buy_near_now and sell_near_now:
+                        new_state, new_bias = "NEAR BOTH 1H LIQUIDITY AREAS", "WAIT FOR SWEEP + CONFIRMATION"
+                    elif buy_near_now:
+                        new_state, new_bias = "NEAR 1H BUY-SIDE LIQUIDITY", "APPROACHING BUY-SIDE LEVEL — WAIT FOR BREAK / REJECTION"
+                    elif sell_near_now:
+                        new_state, new_bias = "NEAR 1H SELL-SIDE LIQUIDITY", "APPROACHING SELL-SIDE LEVEL — WAIT FOR SWEEP / RECLAIM"
+                    else:
+                        new_state, new_bias = "1H LEVELS — NOT NEAR", "WAIT — PRICE OUTSIDE APPROACH AREA"
                 if np.isfinite(latest_price) and latest_price > 0:
                     with _memory_connect() as conn:
-                        conn.execute("""UPDATE liquidity_watch SET price=?,buy_dist_pct=?,sell_dist_pct=?,updated_at_ist=?
-                            WHERE symbol=?""", (latest_price, buy_dist_now, sell_dist_now, detected_at, symbol))
+                        conn.execute("""UPDATE liquidity_watch SET price=?,buy_dist_pct=?,sell_dist_pct=?,state=?,bias=?,updated_at_ist=?
+                            WHERE symbol=?""", (latest_price, buy_dist_now, sell_dist_now, new_state, new_bias, detected_at, symbol))
                 candidates = (
                     ("BUY-SIDE", _safe_num(item.get("buy_level"), np.nan), "High"),
                     ("SELL-SIDE", _safe_num(item.get("sell_level"), np.nan), "Low"),
@@ -5589,6 +5716,32 @@ def _refresh_live_liquidity_touches(max_symbols=100):
         return {"checked": checked, "new_events": inserted, "error": None, "symbols": len(tickers)}
     except Exception as exc:
         return {"checked": 0, "new_events": 0, "error": str(exc)[:240]}
+
+
+_LIVE_LIQUIDITY_TRACKER_THREAD = None
+_LIVE_LIQUIDITY_TRACKER_LOCK = threading.Lock()
+
+
+def _live_liquidity_tracker_loop():
+    while True:
+        try:
+            if _is_market_hours():
+                _refresh_live_liquidity_touches(max_symbols=100)
+        except Exception:
+            pass
+        time.sleep(60)
+
+
+def _ensure_live_liquidity_tracker():
+    global _LIVE_LIQUIDITY_TRACKER_THREAD
+    with _LIVE_LIQUIDITY_TRACKER_LOCK:
+        if _LIVE_LIQUIDITY_TRACKER_THREAD is not None and _LIVE_LIQUIDITY_TRACKER_THREAD.is_alive():
+            return True
+        worker = threading.Thread(target=_live_liquidity_tracker_loop,
+                                  name="nse-live-liquidity-touch-tracker", daemon=True)
+        _LIVE_LIQUIDITY_TRACKER_THREAD = worker
+        worker.start()
+        return True
 
 
 def _render_live_liquidity_touch_monitor(refresh_result=None):
@@ -5726,6 +5879,7 @@ def _render_live_stock_boards():
         rvol,last_price,signal_time_ist FROM volume_expansion_events
         WHERE substr(signal_time_ist,1,10)=? ORDER BY signal_time_ist DESC LIMIT 3000""", (today,))
     if not vol.empty:
+        vol = vol[pd.to_numeric(vol["rvol"], errors="coerce") >= BIG_VOL_RVOL_MIN].copy()
         for _, r in vol.iterrows():
             side = str(r.get("direction") or "").upper()
             frames.append({
@@ -5733,7 +5887,7 @@ def _render_live_stock_boards():
                 "Signal": "BIG VOLUME " + side, "Direction / Bias": side,
                 "Timeframe": r.get("timeframe"), "LTP / Level": r.get("last_price"),
                 "Score / RVOL": r.get("rvol"),
-                "Details": f"Volume { _safe_num(r.get('candle_volume')):,.0f} vs 20-bar avg { _safe_num(r.get('average_volume')):,.0f}"
+                "Details": f"Volume { _safe_num(r.get('candle_volume')):,.0f} vs same-slot avg { _safe_num(r.get('average_volume')):,.0f}"
             })
 
     big = _load_today_table("""SELECT symbol,status,direction,score,price,rvol,source,
@@ -5801,7 +5955,7 @@ def _render_live_stock_boards():
         c2.metric("Big Movement", int(feed["Signal"].astype(str).str.contains("BIG MOVEMENT", case=False).sum()))
         c3.metric("Liquidity / Sweeps", int(feed["Signal"].astype(str).str.contains("LIQUIDITY|SWEEP", case=False, regex=True).sum()))
         c4.metric("Buy / Sell Signals", int(feed["Signal"].astype(str).str.upper().str.contains(
-            r"^(?:BUY|SELL|PRE-BIG BUY|PRE-BIG SELL)(?![- ]*(?:SIDE|LIQUIDITY))", regex=True).sum()))
+            r"^(?:FINAL BUY|FINAL SELL|BUY|SELL|PRE-BIG BUY|PRE-BIG SELL)(?![- ]*(?:SIDE|LIQUIDITY))", regex=True).sum()))
         st.dataframe(feed.head(1000), hide_index=True, height=520, **_stretch())
 
     # Dedicated alert board: completed 5M touches of saved 15M / 1H liquidity levels.
@@ -5850,16 +6004,16 @@ def _render_live_stock_boards():
         volume_board = volume_board.copy()
         volume_board["RVOL"] = pd.to_numeric(volume_board["rvol"], errors="coerce")
         volume_board["Candle Volume"] = pd.to_numeric(volume_board["candle_volume"], errors="coerce")
-        volume_board["20-Candle Avg Volume"] = pd.to_numeric(volume_board["average_volume"], errors="coerce")
+        volume_board["Same-slot Avg Volume"] = pd.to_numeric(volume_board["average_volume"], errors="coerce")
         volume_board["LTP"] = pd.to_numeric(volume_board["last_price"], errors="coerce")
         volume_board["Signal Time (IST)"] = _hhmmss(volume_board["signal_time_ist"])
         volume_board["Volume Strength"] = np.select(
-            [volume_board["RVOL"] >= 3.0, volume_board["RVOL"] >= 2.0],
-            ["EXTREME ≥3x", "STRONG ≥2x"], default="STRONG ≥2x"
+            [volume_board["RVOL"] >= 8.0, volume_board["RVOL"] >= 5.0],
+            ["EXTREME ≥8x", "BIG VOLUME ≥5x"], default="BIG VOLUME ≥5x"
         )
         volume_board = volume_board.sort_values(["RVOL", "signal_time_ist"], ascending=[False, False])
         volume_cols = ["symbol", "timeframe", "direction", "LTP", "Candle Volume",
-                       "20-Candle Avg Volume", "RVOL", "Volume Strength", "Signal Time (IST)"]
+                       "Same-slot Avg Volume", "RVOL", "Volume Strength", "Signal Time (IST)"]
         buy_vol = volume_board[volume_board["direction"].astype(str).str.upper().eq("BUY")]
         sell_vol = volume_board[volume_board["direction"].astype(str).str.upper().eq("SELL")]
         vm1, vm2, vm3 = st.columns(3)
@@ -5934,13 +6088,14 @@ def _render_live_stock_boards():
         liquidity_board["BUY Level Time (IST)"] = liquidity_board["buy_level_time_ist"].map(_display_level_time)
         liquidity_board["SELL Level Time (IST)"] = liquidity_board["sell_level_time_ist"].map(_display_level_time)
         liquidity_board["Updated (IST)"] = _hhmmss(liquidity_board["updated_at_ist"])
-        # Rank by the nearest of the two 1H levels, then keep only the configured proximity band.
-        liquidity_board["Nearest 1H Distance %"] = liquidity_board[["BUY Dist %", "SELL Dist %"]].abs().min(axis=1, skipna=True)
-        buy_d_abs = liquidity_board["BUY Dist %"].abs()
-        sell_d_abs = liquidity_board["SELL Dist %"].abs()
+        # Positive signed distance means the level is still ahead of price.
+        # Negative means already crossed and must not be shown as NEAR.
+        buy_approach = liquidity_board["BUY Dist %"].where(liquidity_board["BUY Dist %"] > 0)
+        sell_approach = liquidity_board["SELL Dist %"].where(liquidity_board["SELL Dist %"] > 0)
+        liquidity_board["Nearest 1H Distance %"] = pd.concat([buy_approach, sell_approach], axis=1).min(axis=1)
         liquidity_board["Nearest 1H Side"] = np.where(
-            sell_d_abs.isna() | (buy_d_abs.notna() & (buy_d_abs <= sell_d_abs)), "BUY-SIDE", "SELL-SIDE")
-        near_mask = liquidity_board["Nearest 1H Distance %"].le(LIQ_NEAR_PCT)
+            sell_approach.isna() | (buy_approach.notna() & (buy_approach <= sell_approach)), "BUY-SIDE", "SELL-SIDE")
+        near_mask = liquidity_board["Nearest 1H Distance %"].between(0, LIQ_NEAR_PCT, inclusive="both")
         liquidity_board = liquidity_board.loc[near_mask].copy()
         liquidity_board = liquidity_board.sort_values(["Nearest 1H Distance %", "updated_at_ist"], ascending=[True, False], na_position="last")
         liq_cols = ["symbol", "LTP", "Nearest 1H Side", "Nearest 1H Distance %",
@@ -5987,6 +6142,8 @@ def show_ai_multi_agent_scanner(client=None):
     """Streamlit page. client is retained for app.py compatibility."""
     st.title("🚀 NSE AI PRO V18 — LIVE MARKET DASHBOARD + SCANNER")
     st.caption("Live Dashboard first • 17 OHLCV agents • Primary: 1H liquidity sweep + next completed 5M confirmation • 15M context • supervised ML AI Brain + optional 1M / News")
+    _ensure_live_signal_tracker()
+    _ensure_live_liquidity_tracker()
     _render_live_dashboard()
     st.info("scanner.py supplies NSE/F&O symbols only (unchanged). Yahoo Finance supplies candles. Yahoo Finance supplies all OHLCV candles; no external broker depth connection or Market Depth API is used.")
     st.caption("Smart Memory: SQLite candles are loaded first; after the initial warm-up, the scanner refreshes a short 2-day overlap and merges it with saved candles. For speed, the extra 1M/20M scan is optional.")
@@ -6085,6 +6242,12 @@ def show_ai_multi_agent_scanner(client=None):
     )
 
 
+    if datetime.now(IST).year > NSE_HOLIDAY_CALENDAR_VERIFIED_THROUGH:
+        st.warning(
+            f"NSE holiday calendar is verified only through {NSE_HOLIDAY_CALENDAR_VERIFIED_THROUGH}. "
+            "Do not rely on auto-scan / session-staleness decisions for a later year until the official NSE holiday circular is added."
+        )
+
     auto_col1, auto_col2 = st.columns(2)
     with auto_col1:
         auto_scan = st.checkbox("⏱️ On-Time Auto Scan (market hours only)", value=False, key="ma_auto_scan")
@@ -6141,7 +6304,10 @@ def show_ai_multi_agent_scanner(client=None):
 
     run_scan_now = st.button("🚀 RUN FULL BATCH SCAN", type="primary", key="run_multi_agent", **_stretch())
     auto_due = bool(st.session_state.pop("ma_auto_scan_due", False))
-    start_scan_requested = run_scan_now or (auto_due and auto_scan and _is_market_hours())
+    calendar_verified = datetime.now(IST).year <= NSE_HOLIDAY_CALENDAR_VERIFIED_THROUGH
+    if auto_scan and not calendar_verified:
+        st.warning("Auto Scan disabled: NSE holiday calendar is not verified for the current year. Manual scan remains available.")
+    start_scan_requested = run_scan_now or (auto_due and auto_scan and calendar_verified and _is_market_hours())
     resume_col, cancel_col = st.columns(2)
     with resume_col:
         resume_scan_now = st.button("▶️ RESUME / CONTINUE SCAN", key="ma_resume_scan", **_stretch())
@@ -6272,6 +6438,10 @@ def show_ai_multi_agent_scanner(client=None):
 
     if run_scan_now:
         saved_job = _scan_job_get(job_id)
+        # Keep the original DONE timestamp before FINALIZED updates updated_at.
+        scan_capture_reference = (
+            _as_ist_timestamp(saved_job.get("updated_at")) if saved_job else None
+        )
         universe = saved_job["config"].get("universe", universe)
         unique_items = [(str(x[0]), str(x[1])) for x in saved_job["config"].get("symbols", [])]
         symbols = [x[0] for x in unique_items]
@@ -6501,7 +6671,7 @@ def show_ai_multi_agent_scanner(client=None):
         "Upside Sweep Time (IST)": None, "Downside Sweep Time (IST)": None,
         "Equal High Liquidity": "NO DATA", "Equal Low Liquidity": "NO DATA",
         "Liquidity Sweep Detail": "Run a fresh scan for liquidity levels",
-        "Candle Volume": None, "Average Volume 20": None, "RVOL": None,
+        "Candle Volume": None, "Same-slot Avg Volume": None, "RVOL": None,
         "Volume Signal": "NO DATA", "Candle Direction": "WAIT",
     }
     for tf in TIMEFRAMES:
@@ -6711,12 +6881,8 @@ def show_ai_multi_agent_scanner(client=None):
         # The worker captures each healthy batch. Only run a final capture on the
         # scan-completion turn; widget reruns must not rebuild event ledgers.
         try:
-            if run_scan_now and not st.session_state.get("ma_restored_from_db", False):
-                _capture_job = _scan_job_get(st.session_state.get("ma_scan_job_id"))
-                _capture_reference = (
-                    _as_ist_timestamp(_capture_job.get("updated_at"))
-                    if _capture_job else pd.Timestamp.now(tz=IST)
-                )
+            if run_scan_now and not restored_from_db:
+                _capture_reference = scan_capture_reference or pd.Timestamp.now(tz=IST)
                 _cap = _capture_all_dashboard_events(result, reference_time=_capture_reference)
                 _n = lambda k: _cap.get(k) if isinstance(_cap.get(k), int) else 0
                 new_events, new_liquidity_events, new_volume_events = _n('signals'), _n('liquidity_sweeps'), _n('big_volume')
@@ -6981,7 +7147,7 @@ def show_ai_multi_agent_scanner(client=None):
         _show_blink_score_table(view[summary_cols].head(300), score_col="Best Stock Score", threshold=80)
 
         st.caption("CSV/Excel include all 51 timeframe-agent outputs, the Real AI Brain fields and the 18th Best Stock Analyst report and each agent reason. 5M PRE-BIG fields are calculated in the core scan; 20M early-movement fields need the optional 1M scan.")
-        st.caption("Signal Time = latest completed 15M candle close (IST). Entry = 5M confirmation close. Stop Loss = 1.5 × 15M ATR; shown only for BUY/SELL and PRE-BIG signals.")
+        st.caption("Signal Time = latest completed 15M candle close (IST). FINAL BUY/SELL requires a valid 15M ATR and stop; otherwise the row is downgraded to WAIT. Stop Loss = 1.5 × 15M ATR.")
 
     file_stamp = info.get("file_stamp", datetime.now(IST).strftime("%Y%m%d_%H%M%S"))
     if st.session_state.get("multi_agent_csv"):
