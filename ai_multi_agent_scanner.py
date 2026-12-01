@@ -2042,6 +2042,7 @@ def _prebig_5m_analysis(df):
         "PRE-BIG Range High": None, "PRE-BIG Range Low": None,
         "PRE-BIG Range Width %": None, "PRE-BIG Volume Build %": None,
         "PRE-BIG RVOL": None, "PRE-BIG Trigger": None,
+        "PRE-BIG Signal Time (IST)": None,
         "PRE-BIG Reason": "Need at least 13 completed 5M candles today",
     }
     required = {"Time", "Open", "High", "Low", "Close", "Volume"}
@@ -2140,6 +2141,12 @@ def _prebig_5m_analysis(df):
         "PRE-BIG Range Width %": round(width_pct, 3),
         "PRE-BIG Volume Build %": round((volume_build-1)*100, 1),
         "PRE-BIG RVOL": round(rvol, 2), "PRE-BIG Trigger": trigger,
+        "PRE-BIG Signal Time (IST)": (
+            _last_candle_close_time(same_session, 5)
+            if status in ("PRE-BIG BULLISH WATCH", "PRE-BIG BEARISH WATCH",
+                          "BULLISH BREAKOUT CONFIRMED", "BEARISH BREAKDOWN CONFIRMED")
+            else None
+        ),
         "PRE-BIG Reason": reason,
     }
 
@@ -2871,6 +2878,9 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
         "1H→5M Confirmation": "NOT CONFIRMED",
         "1H→5M Buy-side Level": None,
         "1H→5M Sell-side Level": None,
+        "1H→5M Buy-side Level Time (IST)": None,
+        "1H→5M Sell-side Level Time (IST)": None,
+        "1H→5M Liquidity Level Time (IST)": None,
         "1H→5M Sweep Candle Time (IST)": None,
         "1H→5M Confirm Candle Time (IST)": None,
         "1H→5M Confirm RVOL": None,
@@ -2896,6 +2906,8 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
         sell_level = _safe_num(levels.get("Sell-side Liquidity"), np.nan)
         out["1H→5M Buy-side Level"] = round(float(buy_level), 2) if np.isfinite(buy_level) else None
         out["1H→5M Sell-side Level"] = round(float(sell_level), 2) if np.isfinite(sell_level) else None
+        out["1H→5M Buy-side Level Time (IST)"] = levels.get("Buy-side Liquidity Time (IST)")
+        out["1H→5M Sell-side Level Time (IST)"] = levels.get("Sell-side Liquidity Time (IST)")
         if not (np.isfinite(buy_level) or np.isfinite(sell_level)):
             out["1H→5M Reason"] = "No valid 1H liquidity levels"
             return out
@@ -2917,8 +2929,6 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
         out["1H→5M Confirm High"] = round(float(cur["High"]), 2)
         out["1H→5M Confirm Low"] = round(float(cur["Low"]), 2)
         out["1H→5M Confirm Close"] = round(float(cur["Close"]), 2)
-        out["1H→5M Confirm Candle Time (IST)"] = _last_candle_close_time(f5, 5)
-
         def close_time(row):
             try:
                 ts = pd.Timestamp(row["Time"])
@@ -2927,7 +2937,6 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
             except Exception:
                 return None
 
-        out["1H→5M Sweep Candle Time (IST)"] = close_time(prev)
         buy_sweep = (np.isfinite(sell_level) and float(prev["Low"]) < sell_level
                      and float(prev["Close"]) > sell_level
                      and float(prev["Close"]) > float(prev["Open"]))
@@ -2935,10 +2944,13 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
                       and float(prev["Close"]) < buy_level
                       and float(prev["Close"]) < float(prev["Open"]))
         if buy_sweep and sell_sweep:
+            out["1H→5M Sweep Candle Time (IST)"] = close_time(prev)
             out["1H→5M Liquidity Setup"] = "BOTH-SIDE SWEEP — WAIT"
             out["1H→5M Reason"] = "Both 1H liquidity sides were swept in the prior 5M candle; no directional signal"
             return out
         if buy_sweep:
+            out["1H→5M Liquidity Level Time (IST)"] = levels.get("Sell-side Liquidity Time (IST)")
+            out["1H→5M Sweep Candle Time (IST)"] = close_time(prev)
             out["1H→5M Early Signal"] = "EARLY BUY — SELL-SIDE SWEPT"
             out["1H→5M Early Signal Time (IST)"] = close_time(prev)
             out["1H→5M Early Sweep Side"] = "SELL-SIDE"
@@ -2946,12 +2958,15 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
             if float(cur["Close"]) > float(prev["High"]) and float(cur["Close"]) > float(cur["Open"]) and rvol >= rvol_min:
                 out["1H→5M Signal"] = "BUY"
                 out["1H→5M Confirmation"] = "CONFIRMED"
+                out["1H→5M Confirm Candle Time (IST)"] = _last_candle_close_time(f5, 5)
                 out["1H→5M Liquidity Setup"] = "BUY — 1H SELL-SIDE SWEEP + 5M CONFIRM"
                 out["1H→5M Reason"] = f"Prior 5M candle swept/reclaimed 1H sell-side level; latest completed 5M closed above sweep high, bullish body, RVOL {rvol:.2f}x"
             else:
                 out["1H→5M Reason"] = f"1H sell-side sweep seen; wait for 5M close above {float(prev['High']):.2f}, bullish body and RVOL ≥ {rvol_min:.1f}x (now {rvol:.2f}x)"
             return out
         if sell_sweep:
+            out["1H→5M Liquidity Level Time (IST)"] = levels.get("Buy-side Liquidity Time (IST)")
+            out["1H→5M Sweep Candle Time (IST)"] = close_time(prev)
             out["1H→5M Early Signal"] = "EARLY SELL — BUY-SIDE SWEPT"
             out["1H→5M Early Signal Time (IST)"] = close_time(prev)
             out["1H→5M Early Sweep Side"] = "BUY-SIDE"
@@ -2959,6 +2974,7 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
             if float(cur["Close"]) < float(prev["Low"]) and float(cur["Close"]) < float(cur["Open"]) and rvol >= rvol_min:
                 out["1H→5M Signal"] = "SELL"
                 out["1H→5M Confirmation"] = "CONFIRMED"
+                out["1H→5M Confirm Candle Time (IST)"] = _last_candle_close_time(f5, 5)
                 out["1H→5M Liquidity Setup"] = "SELL — 1H BUY-SIDE SWEEP + 5M CONFIRM"
                 out["1H→5M Reason"] = f"Prior 5M candle swept/rejected 1H buy-side level; latest completed 5M closed below sweep low, bearish body, RVOL {rvol:.2f}x"
             else:
@@ -2972,12 +2988,16 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
         cur_sell_sweep = (np.isfinite(buy_level) and float(cur["High"]) > buy_level
                           and float(cur["Close"]) < buy_level and float(cur["Close"]) < float(cur["Open"]))
         if cur_buy_sweep:
+            out["1H→5M Liquidity Level Time (IST)"] = levels.get("Sell-side Liquidity Time (IST)")
+            out["1H→5M Sweep Candle Time (IST)"] = close_time(cur)
             out["1H→5M Early Signal"] = "EARLY BUY — SELL-SIDE SWEPT"
             out["1H→5M Early Signal Time (IST)"] = close_time(cur)
             out["1H→5M Early Sweep Side"] = "SELL-SIDE"
             out["1H→5M Liquidity Setup"] = "1H SELL-SIDE SWEPT — EARLY BUY NOW; 5M CONFIRM NEXT"
             out["1H→5M Reason"] = "Latest completed 5M candle swept/reclaimed 1H sell-side liquidity. Early signal is timestamped at this candle close; next completed 5M candle is separate confirmation."
         elif cur_sell_sweep:
+            out["1H→5M Liquidity Level Time (IST)"] = levels.get("Buy-side Liquidity Time (IST)")
+            out["1H→5M Sweep Candle Time (IST)"] = close_time(cur)
             out["1H→5M Early Signal"] = "EARLY SELL — BUY-SIDE SWEPT"
             out["1H→5M Early Signal Time (IST)"] = close_time(cur)
             out["1H→5M Early Sweep Side"] = "BUY-SIDE"
@@ -2991,6 +3011,87 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
         out["1H→5M Liquidity Setup"] = "WAIT — CALCULATION ERROR"
         out["1H→5M Reason"] = f"1H→5M confirmation error: {str(exc)[:140]}"
         return out
+
+
+
+def _slow_price_volume_analysis(frame_5m, frame_15m=None):
+    """Detect compressed/slow 5M price action with rising volume; direction is WATCH until confirmed."""
+    empty = {
+        "Slow Volume Status": "NO SETUP", "Slow Volume Direction": "WAIT",
+        "Slow Volume Build %": None, "Slow Volume RVOL": None,
+        "Slow Price Range %": None, "Slow Volume Signal Time (IST)": None,
+        "Slow Volume Reason": "Need at least 16 completed 5M candles",
+    }
+    required = {"Time", "Open", "High", "Low", "Close", "Volume"}
+    if not isinstance(frame_5m, pd.DataFrame) or not required.issubset(frame_5m.columns):
+        return empty
+    try:
+        d = frame_5m.sort_values("Time").drop_duplicates("Time", keep="last").dropna(
+            subset=["Time", "Open", "High", "Low", "Close", "Volume"]
+        ).reset_index(drop=True)
+        if len(d) < 16:
+            return empty
+        base = d.iloc[-16:-8].copy()
+        recent = d.iloc[-8:-1].copy()  # exclude the latest trigger candle from the compression base
+        last = d.iloc[-1]
+        base_range = float(base["High"].max() - base["Low"].min())
+        recent_range = float(recent["High"].max() - recent["Low"].min())
+        close = _safe_num(last["Close"], np.nan)
+        if not np.isfinite(close) or close <= 0 or base_range <= 0:
+            return empty
+        range_pct = recent_range / close * 100.0
+        compressed = recent_range <= base_range * 0.80
+        prev_vol = _safe_num(base["Volume"].tail(5).mean(), 0.0)
+        recent_vol = _safe_num(recent["Volume"].tail(5).mean(), 0.0)
+        vol_build = recent_vol / prev_vol if prev_vol > 0 else 0.0
+        avg20 = _safe_num(d["Volume"].iloc[:-1].tail(20).mean(), 0.0)
+        last_vol = _safe_num(last["Volume"], 0.0)
+        rvol = last_vol / avg20 if avg20 > 0 else 0.0
+        if not (compressed and vol_build >= 1.20):
+            return {**empty, "Slow Volume Build %": round((vol_build - 1) * 100, 1) if vol_build else None,
+                    "Slow Volume RVOL": round(rvol, 2), "Slow Price Range %": round(range_pct, 3),
+                    "Slow Volume Reason": "Range compression and rising-volume conditions are not both present"}
+
+        opn = _safe_num(last["Open"], np.nan)
+        high = _safe_num(last["High"], np.nan)
+        low = _safe_num(last["Low"], np.nan)
+        span = max(high - low, 1e-9)
+        body = abs(close - opn) / span if np.isfinite(opn) else 0.0
+        base_high = float(recent["High"].max())
+        base_low = float(recent["Low"].min())
+        up_break = close > base_high and close > opn and body >= 0.50 and rvol >= 1.50
+        down_break = close < base_low and close < opn and body >= 0.50 and rvol >= 1.50
+
+        tf_direction = "WAIT"
+        if isinstance(frame_15m, pd.DataFrame) and len(frame_15m) >= 20 and "Close" in frame_15m:
+            c15 = pd.to_numeric(frame_15m["Close"], errors="coerce").dropna()
+            if len(c15) >= 20:
+                e9 = float(c15.ewm(span=9, adjust=False).mean().iloc[-1])
+                e20 = float(c15.ewm(span=20, adjust=False).mean().iloc[-1])
+                last15 = float(c15.iloc[-1])
+                tf_direction = "UP" if last15 > e9 > e20 else "DOWN" if last15 < e9 < e20 else "WAIT"
+
+        direction, status = "WAIT", "SLOW PRICE + VOLUME WATCH"
+        reason = "Price range contracted while recent average volume increased; direction not yet confirmed"
+        if up_break and tf_direction == "UP":
+            direction, status = "UP", "UP CONFIRMED"
+            reason = "Completed 5M upside breakout with strong candle/RVOL and aligned 15M trend"
+        elif down_break and tf_direction == "DOWN":
+            direction, status = "DOWN", "DOWN CONFIRMED"
+            reason = "Completed 5M downside breakdown with strong candle/RVOL and aligned 15M trend"
+        elif up_break or down_break:
+            reason = "5M range break detected, but 15M trend alignment is missing; keep as WATCH"
+
+        return {
+            "Slow Volume Status": status, "Slow Volume Direction": direction,
+            "Slow Volume Build %": round((vol_build - 1) * 100, 1),
+            "Slow Volume RVOL": round(rvol, 2), "Slow Price Range %": round(range_pct, 3),
+            "Slow Volume Signal Time (IST)": _last_candle_close_time(d, 5),
+            "Slow Volume Reason": reason,
+        }
+    except Exception as exc:
+        return {**empty, "Slow Volume Status": "CALCULATION ERROR",
+                "Slow Volume Reason": str(exc)[:140]}
 
 
 def _make_result_row(symbol, yahoo_symbol, payload):
@@ -3109,6 +3210,7 @@ def _make_result_row(symbol, yahoo_symbol, payload):
     row.update(_early_20m_analysis(payload.get("early_1m", pd.DataFrame())))
     row["1M Candle Close (IST)"] = _last_candle_close_time(payload.get("early_1m", pd.DataFrame()), 1)
     row.update(_prebig_5m_analysis(frame_5m))
+    row.update(_slow_price_volume_analysis(frame_5m, frame_15m))
     row.update(_advanced_big_movement_analysis(frame_5m, frame_15m, frame_1h))
     row.update(_amd_stage_analysis(frame_5m, frame_15m))
     row.update(_directional_pre_move_engine(frame_5m))
@@ -4178,6 +4280,39 @@ def _build_excel(result, stamp):
                 writer, index=False, sheet_name="Dashboard", startrow=len(dash_rows)+1
             )
 
+            # Focused signal sheets. Existing full AI Scanner and Dashboard remain intact.
+            def _write_filtered_sheet(sheet_name, frame):
+                safe = frame.copy() if isinstance(frame, pd.DataFrame) else pd.DataFrame()
+                if safe.empty:
+                    safe = pd.DataFrame({"Status": ["No matching records in this scan"]})
+                safe.to_excel(writer, index=False, sheet_name=sheet_name)
+
+            final_col = result.get("Final Signal", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()
+            action_col = result.get("Action Signal", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()
+            _write_filtered_sheet("BUY_SELL", result[final_col.str.contains(r"^(?:BUY|SELL)", regex=True) | action_col.str.contains(r"^(?:BUY|SELL)", regex=True)])
+            pre_mask = result.get("PRE-BIG Status", pd.Series("", index=result.index)).fillna("").astype(str).str.contains("PRE-BIG|BREAKOUT CONFIRMED|BREAKDOWN CONFIRMED", case=False, regex=True)
+            _write_filtered_sheet("PRE_BIG", result[pre_mask])
+            amd = result.get("AMD Stage", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()
+            _write_filtered_sheet("BULL_REVERSAL", result[amd.str.contains("MANIPULATION DOWN-SWEEP|DISTRIBUTION UP", regex=True)])
+            _write_filtered_sheet("BEAR_REVERSAL", result[amd.str.contains("MANIPULATION UP-SWEEP|DISTRIBUTION DOWN", regex=True)])
+            liq_cols = [c for c in result.columns if c.startswith("1H→5M") or c in (
+                "Buy-side Liquidity", "Sell-side Liquidity", "Buy-side Liquidity Time (IST)",
+                "Sell-side Liquidity Time (IST)", "Upside Sweep", "Upside Sweep Time (IST)",
+                "Downside Sweep", "Downside Sweep Time (IST)", "Liquidity Sweep Detail")]
+            liq_mask = result.get("1H→5M Early Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str).ne("WAIT") | result.get("1H→5M Confirmation", pd.Series("NOT CONFIRMED", index=result.index)).fillna("NOT CONFIRMED").astype(str).eq("CONFIRMED")
+            _write_filtered_sheet("LIQUIDITY", result.loc[liq_mask, ["Symbol"] + liq_cols] if liq_cols else result.loc[liq_mask])
+            slow_mask = result.get("Slow Volume Status", pd.Series("NO SETUP", index=result.index)).fillna("NO SETUP").astype(str).isin(["SLOW PRICE + VOLUME WATCH", "UP CONFIRMED", "DOWN CONFIRMED"])
+            _write_filtered_sheet("SLOW_VOLUME", result[slow_mask])
+            try:
+                with _memory_connect() as conn:
+                    history = pd.read_sql_query("""SELECT scanned_at AS 'Scan Time (IST)', symbol AS Stock,
+                        final_signal AS 'Final Signal', direction_movement AS 'Direction Movement',
+                        last_price AS 'Last Price', yahoo_signal_time AS 'Signal Time (IST)'
+                        FROM scan_history ORDER BY scanned_at DESC LIMIT 10000""", conn)
+            except Exception:
+                history = pd.DataFrame()
+            _write_filtered_sheet("SIGNAL_HISTORY", history)
+
             wb = writer.book
             ws = wb["Dashboard"]
             ws.freeze_panes = "A3"
@@ -4242,7 +4377,9 @@ def _build_excel(result, stamp):
                         CellIsRule(operator="equal", formula=['"SELL"'],
                                    fill=PatternFill("solid", fgColor="F4CCCC")),
                     )
-            wb._sheets = [wb["Dashboard"], wb["AI Scanner"]]
+            preferred_order = ["Dashboard", "BUY_SELL", "PRE_BIG", "BULL_REVERSAL",
+                               "BEAR_REVERSAL", "LIQUIDITY", "SLOW_VOLUME", "SIGNAL_HISTORY", "AI Scanner"]
+            wb._sheets = [wb[name] for name in preferred_order if name in wb.sheetnames]
         return buffer.getvalue(), ""
     except Exception as exc:
         return None, str(exc)
@@ -5919,9 +6056,19 @@ def show_ai_multi_agent_scanner(client=None):
         "PRE-BIG Candles": 0, "PRE-BIG Range High": None, "PRE-BIG Range Low": None,
         "PRE-BIG Range Width %": None, "PRE-BIG Volume Build %": None,
         "PRE-BIG RVOL": None, "PRE-BIG Trigger": None,
+        "PRE-BIG Signal Time (IST)": None,
         "PRE-BIG Reason": "Run a fresh scan to calculate 5M PRE-BIG detector",
     }
     for col_name, default_value in prebig_defaults.items():
+        if col_name not in result.columns:
+            result[col_name] = default_value
+    slow_volume_defaults = {
+        "Slow Volume Status": "NO DATA", "Slow Volume Direction": "WAIT",
+        "Slow Volume Build %": None, "Slow Volume RVOL": None,
+        "Slow Price Range %": None, "Slow Volume Signal Time (IST)": None,
+        "Slow Volume Reason": "Run a fresh scan",
+    }
+    for col_name, default_value in slow_volume_defaults.items():
         if col_name not in result.columns:
             result[col_name] = default_value
     liquidity_defaults = {
@@ -6204,6 +6351,8 @@ def show_ai_multi_agent_scanner(client=None):
                 "1H→5M Liquidity Setup", "1H→5M Early Signal", "1H→5M Early Signal Time (IST)",
                 "1H→5M Early Sweep Side", "1H→5M Signal", "1H→5M Confirmation",
                 "1H→5M Buy-side Level", "1H→5M Sell-side Level",
+                "1H→5M Buy-side Level Time (IST)", "1H→5M Sell-side Level Time (IST)",
+                "1H→5M Liquidity Level Time (IST)",
                 "1H→5M Sweep Candle Time (IST)", "1H→5M Confirm Candle Time (IST)",
                 "1H→5M Confirm RVOL", "1H→5M Confirm Open", "1H→5M Confirm High",
                 "1H→5M Confirm Low", "1H→5M Confirm Close", "1H→5M Reason",
@@ -6323,6 +6472,8 @@ def show_ai_multi_agent_scanner(client=None):
             "1H→5M Liquidity Setup", "1H→5M Early Signal", "1H→5M Early Signal Time (IST)",
             "1H→5M Early Sweep Side", "1H→5M Signal", "1H→5M Confirmation",
             "1H→5M Buy-side Level", "1H→5M Sell-side Level",
+            "1H→5M Buy-side Level Time (IST)", "1H→5M Sell-side Level Time (IST)",
+            "1H→5M Liquidity Level Time (IST)",
             "1H→5M Sweep Candle Time (IST)", "1H→5M Confirm Candle Time (IST)",
             "1H→5M Confirm RVOL", "1H→5M Confirm Open", "1H→5M Confirm High",
             "1H→5M Confirm Low", "1H→5M Confirm Close", "1H→5M Reason",
@@ -6357,6 +6508,21 @@ def show_ai_multi_agent_scanner(client=None):
             _show_blink_score_table(prebig_view[prebig_cols], score_col="PRE-BIG Score", threshold=80)
         else:
             st.info("No 5M PRE-BIG setup currently meets the compression + volume + direction rules. This is preferable to forcing a signal.")
+
+        st.subheader("🐢 SLOW PRICE + INCREASING VOLUME STOCKS")
+        slow_view = result[result["Slow Volume Status"].isin([
+            "SLOW PRICE + VOLUME WATCH", "UP CONFIRMED", "DOWN CONFIRMED"
+        ])].copy()
+        if not slow_view.empty:
+            slow_view = slow_view.sort_values(["Slow Volume Status", "Slow Volume Build %"], ascending=[True, False])
+            slow_cols = ["Symbol", "Slow Volume Status", "Slow Volume Direction",
+                         "Slow Volume Build %", "Slow Volume RVOL", "Slow Price Range %",
+                         "Slow Volume Signal Time (IST)", "Last Price", "15M", "Slow Volume Reason"]
+            slow_cols = [c for c in slow_cols if c in slow_view.columns]
+            st.dataframe(slow_view[slow_cols].head(200), hide_index=True, **_stretch())
+        else:
+            st.info("ప్రస్తుతం price compression + increasing volume ఉన్న qualifying stocks లేవు.")
+        st.caption("WATCH అంటే direction నిర్ధారణ కాలేదు. UP/DOWN CONFIRMED కోసం completed 5M breakout, strong candle/RVOL మరియు 15M trend alignment అవసరం.")
 
         summary_cols = [c for c in summary_cols if c in view.columns]
         st.caption(f"Showing top 300 of {len(view):,} rows in the main table. Full results remain available in CSV/Excel.")
