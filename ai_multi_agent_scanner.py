@@ -15,6 +15,7 @@ Yahoo Finance batch edition — advanced movement + false-breakout audit + Live 
 - Optional Yahoo headline context for the strongest technical shortlist.
 - Live Dashboard: one-minute display refresh, immutable signal events, and 1/5/10/15/30-minute Yahoo price snapshots.
 - Additive Pine-compatible 15M liquidity pivots/sweeps with separate pivot, confirmation, and sweep timestamps.
+- 1H liquidity → 5M early sweep signal is timestamped on the exact completed sweep candle; next 5M confirmation remains separate.
 - Compatible entry point: show_ai_multi_agent_scanner(client=None)
 
 requirements.txt:
@@ -2864,6 +2865,9 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
     out = {
         "1H→5M Liquidity Setup": "WAIT — INSUFFICIENT DATA",
         "1H→5M Signal": "WAIT",
+        "1H→5M Early Signal": "WAIT",
+        "1H→5M Early Signal Time (IST)": None,
+        "1H→5M Early Sweep Side": None,
         "1H→5M Confirmation": "NOT CONFIRMED",
         "1H→5M Buy-side Level": None,
         "1H→5M Sell-side Level": None,
@@ -2935,6 +2939,9 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
             out["1H→5M Reason"] = "Both 1H liquidity sides were swept in the prior 5M candle; no directional signal"
             return out
         if buy_sweep:
+            out["1H→5M Early Signal"] = "EARLY BUY — SELL-SIDE SWEPT"
+            out["1H→5M Early Signal Time (IST)"] = close_time(prev)
+            out["1H→5M Early Sweep Side"] = "SELL-SIDE"
             out["1H→5M Liquidity Setup"] = "1H SELL-SIDE SWEPT — WAIT 5M CONFIRM"
             if float(cur["Close"]) > float(prev["High"]) and float(cur["Close"]) > float(cur["Open"]) and rvol >= rvol_min:
                 out["1H→5M Signal"] = "BUY"
@@ -2945,6 +2952,9 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
                 out["1H→5M Reason"] = f"1H sell-side sweep seen; wait for 5M close above {float(prev['High']):.2f}, bullish body and RVOL ≥ {rvol_min:.1f}x (now {rvol:.2f}x)"
             return out
         if sell_sweep:
+            out["1H→5M Early Signal"] = "EARLY SELL — BUY-SIDE SWEPT"
+            out["1H→5M Early Signal Time (IST)"] = close_time(prev)
+            out["1H→5M Early Sweep Side"] = "BUY-SIDE"
             out["1H→5M Liquidity Setup"] = "1H BUY-SIDE SWEPT — WAIT 5M CONFIRM"
             if float(cur["Close"]) < float(prev["Low"]) and float(cur["Close"]) < float(cur["Open"]) and rvol >= rvol_min:
                 out["1H→5M Signal"] = "SELL"
@@ -2962,11 +2972,17 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
         cur_sell_sweep = (np.isfinite(buy_level) and float(cur["High"]) > buy_level
                           and float(cur["Close"]) < buy_level and float(cur["Close"]) < float(cur["Open"]))
         if cur_buy_sweep:
-            out["1H→5M Liquidity Setup"] = "1H SELL-SIDE SWEPT — WAIT NEXT 5M"
-            out["1H→5M Reason"] = "Latest completed 5M candle reclaimed 1H sell-side liquidity; next completed 5M candle must confirm"
+            out["1H→5M Early Signal"] = "EARLY BUY — SELL-SIDE SWEPT"
+            out["1H→5M Early Signal Time (IST)"] = close_time(cur)
+            out["1H→5M Early Sweep Side"] = "SELL-SIDE"
+            out["1H→5M Liquidity Setup"] = "1H SELL-SIDE SWEPT — EARLY BUY NOW; 5M CONFIRM NEXT"
+            out["1H→5M Reason"] = "Latest completed 5M candle swept/reclaimed 1H sell-side liquidity. Early signal is timestamped at this candle close; next completed 5M candle is separate confirmation."
         elif cur_sell_sweep:
-            out["1H→5M Liquidity Setup"] = "1H BUY-SIDE SWEPT — WAIT NEXT 5M"
-            out["1H→5M Reason"] = "Latest completed 5M candle rejected 1H buy-side liquidity; next completed 5M candle must confirm"
+            out["1H→5M Early Signal"] = "EARLY SELL — BUY-SIDE SWEPT"
+            out["1H→5M Early Signal Time (IST)"] = close_time(cur)
+            out["1H→5M Early Sweep Side"] = "BUY-SIDE"
+            out["1H→5M Liquidity Setup"] = "1H BUY-SIDE SWEPT — EARLY SELL NOW; 5M CONFIRM NEXT"
+            out["1H→5M Reason"] = "Latest completed 5M candle swept/rejected 1H buy-side liquidity. Early signal is timestamped at this candle close; next completed 5M candle is separate confirmation."
         else:
             out["1H→5M Liquidity Setup"] = "NO FRESH 1H SWEEP"
             out["1H→5M Reason"] = "No fresh 5M sweep/reclaim of the current 1H liquidity levels"
@@ -6185,7 +6201,8 @@ def show_ai_multi_agent_scanner(client=None):
                 "1H Sell-side Liquidity", "1H Sell-side Liquidity Time (IST)",
                 "1H Upside Sweep", "1H Upside Sweep Time (IST)",
                 "1H Downside Sweep", "1H Downside Sweep Time (IST)",
-                "1H→5M Liquidity Setup", "1H→5M Signal", "1H→5M Confirmation",
+                "1H→5M Liquidity Setup", "1H→5M Early Signal", "1H→5M Early Signal Time (IST)",
+                "1H→5M Early Sweep Side", "1H→5M Signal", "1H→5M Confirmation",
                 "1H→5M Buy-side Level", "1H→5M Sell-side Level",
                 "1H→5M Sweep Candle Time (IST)", "1H→5M Confirm Candle Time (IST)",
                 "1H→5M Confirm RVOL", "1H→5M Confirm Open", "1H→5M Confirm High",
@@ -6213,7 +6230,7 @@ def show_ai_multi_agent_scanner(client=None):
                 st.dataframe(liquidity_panel, hide_index=True, height=440, **_stretch())
             else:
                 st.info("ప్రస్తుతం completed candles ఆధారంగా confirmed liquidity levels / sweep signals లేవు. Signal లేనప్పుడు కల్పిత data చూపించము.")
-            st.caption("BUY-side liquidity = previous swing highs పైన; SELL-side liquidity = previous swing lows కింద. Sweep UP = highs తీసుకొని close తిరిగి కిందకు; Sweep DOWN = lows తీసుకొని close తిరిగి పైకి. Level Time = pivot candle close; Sweep Time = confirmation candle close. All times IST.")
+            st.caption("1H swing highs/lows define liquidity. EARLY signal time = exact completed 5M sweep candle close (IST); next 5M candle confirmation time is shown separately. Early sweep is a watch alert, not a guaranteed entry.")
 
         # 18th Agent report: rank only qualified, actionable stocks.
         st.subheader("🏆 BEST PERFORMANCE STOCKS — 18th Ranking Analyst")
@@ -6303,7 +6320,8 @@ def show_ai_multi_agent_scanner(client=None):
             "5M Buy-side Liquidity", "5M Buy-side Liquidity Time (IST)", "5M Sell-side Liquidity", "5M Sell-side Liquidity Time (IST)", "5M Upside Sweep", "5M Upside Sweep Time (IST)", "5M Downside Sweep", "5M Downside Sweep Time (IST)",
             "15M Buy-side Liquidity", "15M Buy-side Liquidity Time (IST)", "15M Sell-side Liquidity", "15M Sell-side Liquidity Time (IST)", "15M Upside Sweep", "15M Upside Sweep Time (IST)", "15M Downside Sweep", "15M Downside Sweep Time (IST)",
             "1H Buy-side Liquidity", "1H Buy-side Liquidity Time (IST)", "1H Sell-side Liquidity", "1H Sell-side Liquidity Time (IST)", "1H Upside Sweep", "1H Upside Sweep Time (IST)", "1H Downside Sweep", "1H Downside Sweep Time (IST)",
-            "1H→5M Liquidity Setup", "1H→5M Signal", "1H→5M Confirmation",
+            "1H→5M Liquidity Setup", "1H→5M Early Signal", "1H→5M Early Signal Time (IST)",
+            "1H→5M Early Sweep Side", "1H→5M Signal", "1H→5M Confirmation",
             "1H→5M Buy-side Level", "1H→5M Sell-side Level",
             "1H→5M Sweep Candle Time (IST)", "1H→5M Confirm Candle Time (IST)",
             "1H→5M Confirm RVOL", "1H→5M Confirm Open", "1H→5M Confirm High",
