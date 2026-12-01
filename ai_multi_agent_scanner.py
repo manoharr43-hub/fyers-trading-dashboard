@@ -4544,7 +4544,13 @@ def _ensure_patch_tables():
             conn.execute("""CREATE TABLE IF NOT EXISTS liquidity_watch (
                 symbol TEXT PRIMARY KEY, price REAL, buy_level REAL, buy_dist_pct REAL,
                 sell_level REAL, sell_dist_pct REAL, state TEXT, bias TEXT,
-                sweep_tf TEXT, sweep_time_ist TEXT, rvol REAL, updated_at_ist TEXT NOT NULL)""")
+                sweep_tf TEXT, sweep_time_ist TEXT, rvol REAL, updated_at_ist TEXT NOT NULL,
+                buy_level_time_ist TEXT, sell_level_time_ist TEXT)""")
+            # Additive migration for existing SQLite databases; preserve old rows.
+            watch_columns = {r[1] for r in conn.execute("PRAGMA table_info(liquidity_watch)")}
+            for col_name in ("buy_level_time_ist", "sell_level_time_ist"):
+                if col_name not in watch_columns:
+                    conn.execute(f"ALTER TABLE liquidity_watch ADD COLUMN {col_name} TEXT")
             conn.execute("""CREATE TABLE IF NOT EXISTS liquidity_touch_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_key TEXT NOT NULL UNIQUE,
@@ -4975,7 +4981,7 @@ def _capture_big_move_events(result, reference_time=None):
 
 
 def _capture_liquidity_watch(result, reference_time=None):
-    """Cache stocks that are near buy/sell-side liquidity or have a fresh sweep (today only)."""
+    """Cache all scanned stocks against 1H liquidity levels; near list uses 0.5% distance."""
     if not isinstance(result, pd.DataFrame) or result.empty:
         return 0
     _ensure_patch_tables()
@@ -4988,50 +4994,51 @@ def _capture_liquidity_watch(result, reference_time=None):
         if not symbol or not _candle_is_recent(row.get("5M Candle Close (IST)"), 30, now=reference_time):
             continue
         price = _safe_num(row.get("Last Price"), 0.0)
-        buy = _safe_num(row.get("15M Buy-side Liquidity"), np.nan)
-        sell = _safe_num(row.get("15M Sell-side Liquidity"), np.nan)
-        if price <= 0:
+        buy = _safe_num(row.get("1H Buy-side Liquidity"), np.nan)
+        sell = _safe_num(row.get("1H Sell-side Liquidity"), np.nan)
+        if price <= 0 or not (np.isfinite(buy) or np.isfinite(sell)):
             continue
-        buy_d = _safe_num(row.get("Liq Buy Dist %"), np.nan)
-        sell_d = _safe_num(row.get("Liq Sell Dist %"), np.nan)
-        if not np.isfinite(buy_d) and np.isfinite(buy):
-            buy_d = (buy - price) / price * 100
-        if not np.isfinite(sell_d) and np.isfinite(sell):
-            sell_d = (price - sell) / price * 100
+        buy_time = row.get("1H Buy-side Liquidity Time (IST)")
+        sell_time = row.get("1H Sell-side Liquidity Time (IST)")
+        # Absolute distance means the watch still catches price sitting just beyond a swept level.
+        buy_d = abs((buy - price) / price * 100.0) if np.isfinite(buy) else np.nan
+        sell_d = abs((price - sell) / price * 100.0) if np.isfinite(sell) else np.nan
+
         state = bias = sweep_tf = sweep_time = None
-        for tf in ("5M", "15M", "1H"):          # freshest confirmed sweep wins
-            for flag, tcol, st_name, st_bias in (
-                (f"{tf} Upside Sweep", f"{tf} Upside Sweep Time (IST)", "SWEEP UP", "SELL"),
-                (f"{tf} Downside Sweep", f"{tf} Downside Sweep Time (IST)", "SWEEP DOWN", "BUY"),
-            ):
-                limit = {"5M": 30, "15M": 60, "1H": 120}[tf]
-                if str(row.get(flag, "NO")).upper() == "YES" and _candle_is_recent(row.get(tcol), limit, now=reference_time):
-                    cur = _as_ist_timestamp(sweep_time) if sweep_time else None
-                    new = _as_ist_timestamp(row.get(tcol))
-                    if new is not None and (cur is None or new > cur):
-                        state, bias, sweep_tf, sweep_time = st_name, st_bias, tf, new.isoformat(timespec="seconds")
+        # Fresh 1H sweep gets priority, but remains a WATCH state, not an entry signal.
+        for flag, tcol, st_name, st_bias in (
+            ("1H Upside Sweep", "1H Upside Sweep Time (IST)", "1H BUY-SIDE SWEPT", "SELL WATCH"),
+            ("1H Downside Sweep", "1H Downside Sweep Time (IST)", "1H SELL-SIDE SWEPT", "BUY WATCH"),
+        ):
+            if str(row.get(flag, "NO")).upper() == "YES" and _candle_is_recent(row.get(tcol), 120, now=reference_time):
+                candidate = _as_ist_timestamp(row.get(tcol))
+                current = _as_ist_timestamp(sweep_time) if sweep_time else None
+                if candidate is not None and (current is None or candidate > current):
+                    state, bias, sweep_tf = st_name, st_bias, "1H"
+                    sweep_time = candidate.isoformat(timespec="seconds")
+
+        buy_near = np.isfinite(buy_d) and buy_d <= LIQ_NEAR_PCT
+        sell_near = np.isfinite(sell_d) and sell_d <= LIQ_NEAR_PCT
         if state is None:
-            buy_near = np.isfinite(buy_d) and 0 <= buy_d <= LIQ_NEAR_PCT
-            sell_near = np.isfinite(sell_d) and 0 <= sell_d <= LIQ_NEAR_PCT
             if buy_near and sell_near:
-                state, bias = "NEAR BOTH LIQUIDITY LEVELS", "WAIT FOR SWEEP + CANDLE CONFIRMATION"
+                state, bias = "NEAR BOTH 1H LIQUIDITY AREAS", "WAIT FOR SWEEP + CONFIRMATION"
             elif buy_near:
-                state, bias = "NEAR BUY-SIDE LIQUIDITY", "BUY-SIDE ABOVE: BREAKOUT OR REJECTION WATCH"
+                state, bias = "NEAR 1H BUY-SIDE LIQUIDITY", "ABOVE/BELOW LEVEL — BREAKOUT OR REJECTION WATCH"
             elif sell_near:
-                state, bias = "NEAR SELL-SIDE LIQUIDITY", "SELL-SIDE BELOW: BREAKDOWN OR REJECTION WATCH"
-            elif np.isfinite(buy) or np.isfinite(sell):
-                state, bias = "LIQUIDITY LEVELS WATCH", "WAIT — LEVELS NOT YET NEAR PRICE"
+                state, bias = "NEAR 1H SELL-SIDE LIQUIDITY", "ABOVE/BELOW LEVEL — BREAKDOWN OR REVERSAL WATCH"
             else:
-                continue
+                state, bias = "1H LEVELS — NOT NEAR", "WAIT — PRICE OUTSIDE 0.5% AREA"
         fin = lambda x: float(x) if np.isfinite(x) else None
         rows.append((symbol, price, fin(buy), fin(buy_d), fin(sell), fin(sell_d), state, bias,
-                     sweep_tf, sweep_time, _safe_num(row.get("Big Volume RVOL"), 0.0), now_text))
+                     sweep_tf, sweep_time, _safe_num(row.get("1H RVOL"), 0.0), now_text,
+                     str(buy_time) if buy_time else None, str(sell_time) if sell_time else None))
     with _memory_connect() as conn:
         conn.execute("DELETE FROM liquidity_watch WHERE substr(updated_at_ist,1,10)<>?", (_today_text(),))
         if rows:
             conn.executemany("""INSERT OR REPLACE INTO liquidity_watch
                 (symbol,price,buy_level,buy_dist_pct,sell_level,sell_dist_pct,state,bias,
-                 sweep_tf,sweep_time_ist,rvol,updated_at_ist) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
+                 sweep_tf,sweep_time_ist,rvol,updated_at_ist,buy_level_time_ist,sell_level_time_ist)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
     return len(rows)
 
 
@@ -5173,6 +5180,17 @@ def _refresh_live_liquidity_touches(max_symbols=100):
                 checked += 1
                 item = ticker_to_row[ticker]
                 symbol = str(item.get("symbol", ticker))
+                # Refresh the latest available completed 1M price and 1H-level distances.
+                latest_bar = recent.iloc[0]
+                latest_price = _safe_num(latest_bar.get("Close"), np.nan)
+                buy_level_now = _safe_num(item.get("buy_level"), np.nan)
+                sell_level_now = _safe_num(item.get("sell_level"), np.nan)
+                buy_dist_now = abs((buy_level_now - latest_price) / latest_price * 100.0) if np.isfinite(buy_level_now) and np.isfinite(latest_price) and latest_price > 0 else None
+                sell_dist_now = abs((latest_price - sell_level_now) / latest_price * 100.0) if np.isfinite(sell_level_now) and np.isfinite(latest_price) and latest_price > 0 else None
+                if np.isfinite(latest_price) and latest_price > 0:
+                    with _memory_connect() as conn:
+                        conn.execute("""UPDATE liquidity_watch SET price=?,buy_dist_pct=?,sell_dist_pct=?,updated_at_ist=?
+                            WHERE symbol=?""", (latest_price, buy_dist_now, sell_dist_now, detected_at, symbol))
                 candidates = (
                     ("BUY-SIDE", _safe_num(item.get("buy_level"), np.nan), "High"),
                     ("SELL-SIDE", _safe_num(item.get("sell_level"), np.nan), "Low"),
@@ -5183,7 +5201,7 @@ def _refresh_live_liquidity_touches(max_symbols=100):
                     # Cooldown is per stock + liquidity side, regardless of repeated minute bars.
                     with _memory_connect() as conn:
                         prior = conn.execute(
-                            "SELECT MAX(captured_at_ist) FROM liquidity_touch_events WHERE symbol=? AND side=? AND timeframe='1M'",
+                            "SELECT MAX(captured_at_ist) FROM liquidity_touch_events WHERE symbol=? AND side=? AND timeframe='1M' AND source_timeframe='1H'",
                             (symbol, side),
                         ).fetchone()
                     prior_time = _as_ist_timestamp(prior[0]) if prior and prior[0] else None
@@ -5213,7 +5231,7 @@ def _refresh_live_liquidity_touches(max_symbols=100):
                     conn.executemany("""INSERT OR IGNORE INTO liquidity_touch_events
                         (event_key,symbol,side,timeframe,source_timeframe,level,touch_price,candle_high,candle_low,rvol,
                          signal_time_ist,captured_at_ist) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        [(*r[:4], "15M", *r[4:]) for r in rows])
+                        [(*r[:4], "1H", *r[4:]) for r in rows])
                     inserted += conn.total_changes - before
         return {"checked": checked, "new_events": inserted, "error": None, "symbols": len(tickers)}
     except Exception as exc:
@@ -5222,7 +5240,7 @@ def _refresh_live_liquidity_touches(max_symbols=100):
 
 def _render_live_liquidity_touch_monitor(refresh_result=None):
     """Display 1M liquidity touches with separate candle and detection timestamps."""
-    st.markdown("#### ⚡ LIVE 1M BUY-SIDE / SELL-SIDE LIQUIDITY TOUCH MONITOR")
+    st.markdown("#### ⚡ LIVE 1M TOUCH MONITOR — 1H LIQUIDITY LEVELS")
     if refresh_result and refresh_result.get("error"):
         st.warning(f"Yahoo 1M liquidity monitor: {refresh_result['error']}")
     if refresh_result and refresh_result.get("message"):
@@ -5230,7 +5248,7 @@ def _render_live_liquidity_touch_monitor(refresh_result=None):
     today = _today_text()
     board = _load_today_table("""SELECT symbol,side,timeframe,source_timeframe,level,touch_price,rvol,
         signal_time_ist,captured_at_ist FROM liquidity_touch_events
-        WHERE substr(signal_time_ist,1,10)=? ORDER BY captured_at_ist DESC LIMIT 500""", (today,))
+        WHERE substr(signal_time_ist,1,10)=? AND source_timeframe='1H' ORDER BY captured_at_ist DESC LIMIT 500""", (today,))
     if board.empty:
         st.caption("ఇంకా తాజా 1M BUY-side / SELL-side liquidity touch నమోదు కాలేదు. ముందుగా Full Scanner ద్వారా liquidity levels save చేయండి.")
         return
@@ -5243,7 +5261,7 @@ def _render_live_liquidity_touch_monitor(refresh_result=None):
                                   "source_timeframe":"Level TF"})
     st.dataframe(board[["Detected Time (IST)","Candle Time (IST)","Stock","Liquidity Side","Touch TF",
                         "Level TF","Level","Touch Price"]].head(150), hide_index=True, **_stretch())
-    st.caption("Detected Time = app poll చేసిన సమయం; Candle Time = Yahoo 1-minute bar timestamp. Yahoo data delay వల్ల ఇది tick-exact alert కాదు. Touch నమోదు కావాలంటే completed 1M candle rangeలో level ఉండాలి (Low ≤ Level ≤ High).")
+    st.caption("Level source = 1H chart swing liquidity. Touch TF = 1M Yahoo candle. Detected Time = app poll చేసిన సమయం; Candle Time = Yahoo 1-minute bar timestamp. ఇది tick-exact alert కాదు.")
 
 def _capture_all_dashboard_events(result, reference_time=None):
     """One call for every dashboard ledger; stale scans never create fresh live events."""
@@ -5538,10 +5556,11 @@ def _render_live_stock_boards():
         st.caption("WATCH = early setup only; BREAKOUT CONFIRMED / BUY CONFIRMED / SELL CONFIRMED remain separate states. Score is a screening score, not a probability.")
 
     # Standalone liquidity board: show both nearby levels and confirmed sweep bias.
-    st.markdown("#### 💧 LIVE BUY-SIDE / SELL-SIDE LIQUIDITY WATCH")
+    st.markdown("#### 💧 ALL STOCKS — 1H LIQUIDITY AREA NEAR CURRENT PRICE")
     liquidity_board = _load_today_table(
         """SELECT symbol,price,buy_level,buy_dist_pct,sell_level,sell_dist_pct,
-                  state,bias,sweep_tf,sweep_time_ist,rvol,updated_at_ist
+                  state,bias,sweep_tf,sweep_time_ist,rvol,updated_at_ist,
+                  buy_level_time_ist,sell_level_time_ist
            FROM liquidity_watch WHERE substr(updated_at_ist,1,10)=?
            ORDER BY updated_at_ist DESC LIMIT 1000""",
         (today,),
@@ -5556,12 +5575,27 @@ def _render_live_stock_boards():
         liquidity_board["SELL Dist %"] = pd.to_numeric(liquidity_board["sell_dist_pct"], errors="coerce")
         liquidity_board["LTP"] = pd.to_numeric(liquidity_board["price"], errors="coerce")
         liquidity_board["RVOL"] = pd.to_numeric(liquidity_board["rvol"], errors="coerce")
+        def _display_level_time(value):
+            stamp = _as_ist_timestamp(value)
+            return stamp.strftime("%Y-%m-%d %H:%M") if stamp is not None else "—"
+        liquidity_board["BUY Level Time (IST)"] = liquidity_board["buy_level_time_ist"].map(_display_level_time)
+        liquidity_board["SELL Level Time (IST)"] = liquidity_board["sell_level_time_ist"].map(_display_level_time)
         liquidity_board["Updated (IST)"] = _hhmmss(liquidity_board["updated_at_ist"])
-        liquidity_board = liquidity_board.sort_values(["RVOL", "updated_at_ist"], ascending=[False, False])
-        liq_cols = ["symbol", "LTP", "BUY Liquidity", "BUY Dist %", "SELL Liquidity",
-                    "SELL Dist %", "state", "bias", "sweep_tf", "RVOL", "Updated (IST)"]
-        st.dataframe(liquidity_board[liq_cols].head(200), hide_index=True, **_stretch())
-        st.caption("BUY-side liquidity = prior swing highs; SELL-side liquidity = prior swing lows. Level watch మాత్రమే trade signal కాదు. Sweep తర్వాత rejection candle + volume + timeframe confirmation వచ్చినప్పుడే BUY/SELL confirmationగా చూడాలి.")
+        # Rank by the nearest of the two 1H levels, then keep only the configured proximity band.
+        liquidity_board["Nearest 1H Distance %"] = liquidity_board[["BUY Dist %", "SELL Dist %"]].abs().min(axis=1, skipna=True)
+        buy_d_abs = liquidity_board["BUY Dist %"].abs()
+        sell_d_abs = liquidity_board["SELL Dist %"].abs()
+        liquidity_board["Nearest 1H Side"] = np.where(
+            sell_d_abs.isna() | (buy_d_abs.notna() & (buy_d_abs <= sell_d_abs)), "BUY-SIDE", "SELL-SIDE")
+        near_mask = liquidity_board["Nearest 1H Distance %"].le(LIQ_NEAR_PCT)
+        liquidity_board = liquidity_board.loc[near_mask].copy()
+        liquidity_board = liquidity_board.sort_values(["Nearest 1H Distance %", "updated_at_ist"], ascending=[True, False], na_position="last")
+        liq_cols = ["symbol", "LTP", "Nearest 1H Side", "Nearest 1H Distance %",
+                    "BUY Liquidity", "BUY Dist %", "BUY Level Time (IST)",
+                    "SELL Liquidity", "SELL Dist %", "SELL Level Time (IST)",
+                    "state", "bias", "sweep_tf", "RVOL", "Updated (IST)"]
+        st.dataframe(liquidity_board[liq_cols].head(300), hide_index=True, **_stretch())
+        st.caption(f"ఈ ప్రత్యేక List: All scanned stocksలో 1H Chart Swing High/Low Liquidity Levels నుంచి ప్రస్తుత ధర ±{LIQ_NEAR_PCT:.2f}% లోపు ఉన్నవి మాత్రమే. Full scan అన్ని stocks ధరలను refresh చేస్తుంది; Live 1M polling Yahoo పరిమితుల కోసం nearest 100 stocks‌ను మాత్రమే update చేస్తుంది. BUY-side = 1H swing highs; SELL-side = 1H swing lows. Near Level అనేది entry signal కాదు; 15M direction + 5M candle confirmation తర్వాత మాత్రమే trade setup పరిశీలించాలి.")
 
     st.download_button(
         "Download today's complete signal feed (CSV)",
