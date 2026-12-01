@@ -6,7 +6,7 @@ Yahoo Finance batch edition — advanced movement + false-breakout audit + Live 
 - Yahoo Finance supplies all OHLCV candles and technical-analysis data.
 - Yahoo Finance is the only market-data provider; no external broker depth/API depth dependency.
 - Data Quality Gate + 15M Market Regime context before the 17-agent decision.
-- 17 OHLCV rule-based agents on completed 5M, 15M and 1H candles; live BUY/SELL requires 5M+15M agreement and no opposite 1H trend.
+- 17 OHLCV rule-based agents on completed 5M, 15M and 1H candles; live BUY/SELL requires 1H liquidity sweep + next completed 5M confirmation; entry = 5M confirm close and no opposite 1H trend.
 - Directional UP/DOWN early pre-move watch using completed 5M candles + 15M alignment.
 - Separate 20-candle 1M compression / volume buildup / breakout detector.
 - Advanced Big Movement module: compression, directional pressure, breakout failure risk, retest and continuation context.
@@ -565,7 +565,7 @@ def _capture_liquidity_sweep_events(result, reference_time=None):
                 if str(row.get(flag_col, "NO")).upper() != "YES":
                     continue
                 stamp = _as_ist_timestamp(row.get(time_col))
-                entry = _safe_num(row.get("Last Price"), 0.0)
+                entry = _safe_num(row.get("15M Close"), _safe_num(row.get("Last Price"), 0.0))
                 if stamp is None or entry <= 0 or not _is_fresh_signal_time(stamp, now=reference_time):
                     continue
                 stop, target = _risk_levels_for_event(row, direction, entry)
@@ -684,12 +684,16 @@ def _refresh_live_signal_prices():
         # Chunking limits oversized requests; provider throttling can still occur.
         for start in range(0, len(tickers), LIVE_YAHOO_BATCH_SIZE):
             batch = tuple(tickers[start:start + LIVE_YAHOO_BATCH_SIZE])
-            with _LIVE_YF_LOCK:
+            if not _YF_LOCK.acquire(timeout=3):
+                return {"updated": updated, "error": None, "symbols": len(tickers), "skipped": True}
+            try:
                 data = yf.download(
                     tickers=list(batch), period="1d", interval="1m",
                     auto_adjust=False, actions=False, progress=False,
                     threads=False, group_by="ticker", timeout=20,
                 )
+            finally:
+                _YF_LOCK.release()
             if data is None or data.empty:
                 continue
             for ticker in batch:
@@ -735,7 +739,12 @@ def _refresh_live_signal_prices():
                             # Evaluate every completed 1M bar after the signal candle,
                             # including bars before the dashboard captured the event.
                             anchor = signal_stamp
-                            future_bars = prices[prices["time"] >= anchor]
+                            # Keep the latest (potentially still-forming) 1M bar
+                            # for live price display, but never use it to lock WIN/LOSS.
+                            outcome_prices = (
+                                prices.iloc[:-1].copy() if len(prices) > 1 else prices.copy()
+                            )
+                            future_bars = outcome_prices[outcome_prices["time"] >= anchor]
                             resolved = None
                             resolved_time = None
                             for _, bar in future_bars.iterrows():
@@ -2518,7 +2527,7 @@ def _early_signal_decision(row):
         "Early Signal": "WAIT", "Early Direction": "WAIT",
         "Early Evidence Score": 0, "Early Confirmation": "NOT CONFIRMED",
         "Early Signal Reason": "Insufficient completed-candle evidence",
-        "Early Signal Time (IST)": None, "1M Candle Close (IST)": None,
+        "Early Signal Time (IST)": None,
     }
     try:
         one_dir = str(row.get("20M Direction", "WAIT") or "WAIT").upper()
@@ -3423,6 +3432,7 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         "5M Candles": analyses["5M"]["candles"], "15M Candles": analyses["15M"]["candles"],
         "1H Candles": analyses["1H"]["candles"],
         "Last Price": analyses["5M"]["close"] if analyses["5M"].get("close") is not None else analyses["15M"]["close"],
+        "15M Close": analyses["15M"]["close"],
         "15M RSI": analyses["15M"]["rsi"], "Errors": " | ".join(payload.get("errors", [])),
         "Data Quality": quality["status"],
         "Data Quality Reason": quality["reason"],
@@ -3554,6 +3564,10 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         row["Action Signal"] = "WAIT"
     if str(row.get("Data Quality", "PASS")).strip().upper() != "PASS":
         row["Advanced Big Move"] = "NO DATA"
+        row["Impulse Status"] = "NO DATA"
+        row["Early Compression Status"] = "NO DATA"
+        row["Impulse Direction"] = "WAIT"
+        row["Early Compression Direction"] = "WAIT"
         row["Action Signal"] = "NO DATA"
         row["Early Signal"] = "WAIT — DATA QUALITY FAIL"
         row["Early Direction"] = "WAIT"
@@ -3620,7 +3634,7 @@ def _make_result_row(symbol, yahoo_symbol, payload):
             row["Final Signal"] = "WAIT"
             # Preserve informative agent labels (PRE-BIG, SWEEP, BREAKOUT,
             # IMPULSE/WATCH) without promoting them to executable entries.
-            keep_prefixes = ("PRE-BIG", "SWEEP", "BREAKOUT", "BREAKDOWN", "FALSE", "BIG IMPULSE", "IMPULSE", "WATCH", "EXTENDED")
+            keep_prefixes = ("PRE-BIG", "SWEEP", "BREAKOUT", "BREAKDOWN", "FALSE", "BIG IMPULSE", "IMPULSE", "WATCH", "EXTENDED", "BUY CONFIRMED", "SELL CONFIRMED")
             if legacy_action_signal and legacy_action_signal.upper().startswith(keep_prefixes):
                 row["Action Signal"] = legacy_action_signal
             elif legacy_final_signal.startswith(("PRE-BIG", "SWEEP", "BREAKOUT", "BREAKDOWN")):
@@ -3821,6 +3835,33 @@ def _best_stock_analyst(row):
             "Best Stock Side": "WAIT", "Best Stock Grade": "NOT QUALIFIED",
             "Best Stock Reason": "No actionable BUY/SELL consensus",
             "Best Stock Filter": "REJECT",
+        }
+
+    # Reversal qualification: a confirmed 1H liquidity sweep followed by a
+    # completed 5M confirmation can qualify before 15M trend fully turns.
+    liq = str(row.get("1H→5M Confirmation", "")).upper() == "CONFIRMED"
+    if liq and signal in ("BUY", "SELL"):
+        rv = _safe_num(row.get("1H→5M Confirm RVOL"), 0)
+        score = 60 + min(25, max(0, (rv - 2.0) * 10))
+        if str(row.get("Market Regime", "")).upper() != "HIGH VOLATILITY":
+            score += 10
+        opp15 = (
+            (signal == "BUY" and str(row.get("15M", "")).upper() == "SELL")
+            or (signal == "SELL" and str(row.get("15M", "")).upper() == "BUY")
+        )
+        if opp15:
+            score -= 10
+        total = int(max(0, min(100, round(score))))
+        return {
+            "18th Agent": "QUALIFIED" if total >= 75 else "WATCHLIST",
+            "Best Stock Score": total,
+            "Best Stock Side": signal,
+            "Best Stock Grade": "A" if total >= 85 else "B" if total >= 75 else "BELOW 75",
+            "Best Stock Reason": (
+                f"1H sweep + 5M confirm; RVOL {rv:.2f}x; "
+                f"15M {'opposes' if opp15 else 'not opposing'}"
+            ),
+            "Best Stock Filter": "PASS" if total >= 75 else "BELOW 75",
         }
 
     # Direct trend has priority; if it is WAIT, use that timeframe's Pre-Big agent.
@@ -4755,7 +4796,8 @@ def _load_latest_prescan_to_local_job(universe, batch_size=50, period="59d"):
         "prescan_run_id": run["id"], "prescan_completed_at": run.get("completed_at"),
     }
     job_id = _scan_job_create(config)
-    saved_at = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S %Z")
+    completed_ts = _as_ist_timestamp(run.get("completed_at")) or datetime.now(IST)
+    saved_at = completed_ts.strftime("%Y-%m-%d %H:%M:%S %Z")
     insert_rows = []
     for payload in ordered_rows:
         sym = str(payload.get("Symbol", ""))
@@ -5052,8 +5094,6 @@ def _capture_signal_events(result, reference_time=None):
         breakout = str(row.get("Breakout Signal", "WAIT") or "WAIT").strip().upper()
         multi = str(row.get("Multi-TF Breakout", "WAIT") or "WAIT").strip().upper()
         advanced = str(row.get("Advanced Big Move", "") or "").strip().upper()
-        if advanced == "FALSE BREAKOUT RISK":
-            continue
         signal_type, direction = None, None
         if final_signal in actionable:
             direction = "UP" if "BUY" in final_signal else "DOWN"
@@ -5097,6 +5137,9 @@ def _capture_signal_events(result, reference_time=None):
                 early_key = f"{symbol}|{early_type}|{early_text}"
                 early_watch_rows.append((early_key, symbol, str(row.get("Yahoo Symbol", "") or "").strip(),
                     early_type, early_direction, float(early_price), early_text, now_text, now_text))
+        # A false breakout suppresses a trade event, not the independent early-sweep WATCH above.
+        if advanced == "FALSE BREAKOUT RISK":
+            continue
         if not signal_type:
             continue
         # Confirmed 1H→5M entries are timestamped at the 5M confirmation
@@ -5231,11 +5274,11 @@ def _capture_big_move_events(result, reference_time=None):
         impulse_score = _safe_num(row.get("Impulse Score"), 0)
         if impulse_status in ("BIG IMPULSE UP", "BIG IMPULSE DOWN") and impulse_dir in ("UP", "DOWN") and impulse_score >= 60:
             cands.append((impulse_status, impulse_dir, impulse_score, "5M IMPULSE",
-                          row.get("Big Move Range High"), row.get("Big Move Range Low"), row.get("Impulse RVOL"),
+                          None, None, row.get("Impulse RVOL"),
                           f"{row.get('Impulse Stage')}: {row.get('Impulse Reason')}"))
         elif impulse_status in ("IMPULSE BUILDING UP", "IMPULSE BUILDING DOWN") and impulse_dir in ("UP", "DOWN") and impulse_score >= 55:
             cands.append((impulse_status, impulse_dir, impulse_score, "5M IMPULSE BUILDING",
-                          row.get("Big Move Range High"), row.get("Big Move Range Low"), row.get("Impulse RVOL"),
+                          None, None, row.get("Impulse RVOL"),
                           row.get("Impulse Reason")))
         v2_dir = str(row.get("Big Move V2 Direction", "WAIT") or "WAIT").upper()
         if v2_dir in ("UP", "DOWN") and _safe_num(row.get("Big Move V2 Score"), 0) >= 70:
@@ -5446,12 +5489,16 @@ def _refresh_live_liquidity_touches(max_symbols=100):
         checked = 0
         for start in range(0, len(tickers), LIVE_YAHOO_BATCH_SIZE):
             batch = tuple(tickers[start:start + LIVE_YAHOO_BATCH_SIZE])
-            with _LIVE_YF_LOCK:
+            if not _YF_LOCK.acquire(timeout=3):
+                return {"checked": checked, "new_events": inserted, "error": None, "skipped": True}
+            try:
                 data = yf.download(
                     tickers=list(batch), period="1d", interval="1m",
                     auto_adjust=False, actions=False, progress=False,
                     threads=False, group_by="ticker", timeout=20,
                 )
+            finally:
+                _YF_LOCK.release()
             if not isinstance(data, pd.DataFrame) or data.empty:
                 continue
             rows = []
@@ -5939,7 +5986,7 @@ def _primary_direction_confirmation(row):
 def show_ai_multi_agent_scanner(client=None):
     """Streamlit page. client is retained for app.py compatibility."""
     st.title("🚀 NSE AI PRO V18 — LIVE MARKET DASHBOARD + SCANNER")
-    st.caption("Live Dashboard first • 17 OHLCV agents • Primary: 5M + 15M confirmation • 1H context • supervised ML AI Brain + optional 1M / News")
+    st.caption("Live Dashboard first • 17 OHLCV agents • Primary: 1H liquidity sweep + next completed 5M confirmation • 15M context • supervised ML AI Brain + optional 1M / News")
     _render_live_dashboard()
     st.info("scanner.py supplies NSE/F&O symbols only (unchanged). Yahoo Finance supplies candles. Yahoo Finance supplies all OHLCV candles; no external broker depth connection or Market Depth API is used.")
     st.caption("Smart Memory: SQLite candles are loaded first; after the initial warm-up, the scanner refreshes a short 2-day overlap and merges it with saved candles. For speed, the extra 1M/20M scan is optional.")
@@ -5999,11 +6046,17 @@ def show_ai_multi_agent_scanner(client=None):
     # Count each source separately and retain membership for the report.
     _fo_tickers = {_to_yahoo_symbol(x) for x in fo_symbols if _to_yahoo_symbol(x)}
     _nse_tickers = {_to_yahoo_symbol(x) for x in nse_symbols if _to_yahoo_symbol(x)}
-    _universe_by_ticker = {
-        ticker: ("BOTH" if ticker in _fo_tickers and ticker in _nse_tickers
-                 else "F&O" if ticker in _fo_tickers else "NSE")
-        for _, ticker in unique_items
-    }
+    _universe_map_sig = (
+        universe, tuple(unique_items), tuple(sorted(_fo_tickers)), tuple(sorted(_nse_tickers))
+    )
+    if st.session_state.get("ma_universe_map_sig") != _universe_map_sig:
+        st.session_state["ma_universe_by_ticker"] = {
+            ticker: ("BOTH" if ticker in _fo_tickers and ticker in _nse_tickers
+                     else "F&O" if ticker in _fo_tickers else "NSE")
+            for _, ticker in unique_items
+        }
+        st.session_state["ma_universe_map_sig"] = _universe_map_sig
+    _universe_by_ticker = st.session_state.get("ma_universe_by_ticker", {})
     _nse_unique_count = len(_nse_tickers)
     _fo_unique_count = len(_fo_tickers)
     _combined_unique_count = len(unique_items)
@@ -6048,7 +6101,12 @@ def show_ai_multi_agent_scanner(client=None):
                 )
             st.session_state["ma_scan_job_id"] = loaded_job_id
             st.session_state.pop("ma_scan_finalized_job", None)
-            st.session_state["ma_restored_from_db"] = False
+            completed_ts = _as_ist_timestamp(loaded_run.get("completed_at"))
+            is_stale_prescan = (
+                completed_ts is None
+                or (datetime.now(IST) - completed_ts).total_seconds() > 20 * 60
+            )
+            st.session_state["ma_restored_from_db"] = bool(is_stale_prescan)
             st.session_state["ma_discarded"] = False
             st.success(
                 f"Loaded {loaded_count:,} stocks • {loaded_run.get('scheduled_type', 'BACKGROUND')} • "
@@ -6143,6 +6201,9 @@ def show_ai_multi_agent_scanner(client=None):
             job = _scan_job_get(job_id)
 
     if start_scan_requested:
+        st.session_state.pop("ma_report_enrichment_sig", None)
+        st.session_state.pop("ma_csv_signature", None)
+        st.session_state.pop("ma_universe_map_sig", None)
         if job and job["status"] in ("RUNNING", "PAUSED"):
             st.warning("ఒక scan ఇప్పటికే pending/running లో ఉంది. దాన్ని Resume చేయండి; duplicate scan ప్రారంభించలేదు.")
         else:
@@ -6313,14 +6374,22 @@ def show_ai_multi_agent_scanner(client=None):
         st.info("No results yet. Press RUN FULL BATCH SCAN.")
         return
 
-    # Additive report fields; existing signal calculations remain unchanged.
-    if "Yahoo Symbol" in result.columns:
-        result["Universe"] = result["Yahoo Symbol"].astype(str).map(_universe_by_ticker).fillna(universe)
-    else:
-        result["Universe"] = universe
-    result["Primary Direction Confirmation"] = result.apply(
-        _primary_direction_confirmation, axis=1
+    # Additive report fields are computed once per completed job/result size.
+    _report_enrichment_sig = (
+        str(st.session_state.get("ma_scan_job_id", "")), len(result)
     )
+    if st.session_state.get("ma_report_enrichment_sig") != _report_enrichment_sig:
+        if "Yahoo Symbol" in result.columns:
+            result["Universe"] = result["Yahoo Symbol"].astype(str).map(_universe_by_ticker).fillna(universe)
+        else:
+            result["Universe"] = universe
+        result["Primary Direction Confirmation"] = result.apply(
+            _primary_direction_confirmation, axis=1
+        )
+        st.session_state["ma_report_enrichment_sig"] = _report_enrichment_sig
+        st.session_state["multi_agent_results"] = result
+    else:
+        result = st.session_state.get("multi_agent_results", result)
 
     # Re-apply the hard quality gate to restored/session-cached rows as well.
     if "Data Quality" in result.columns:
@@ -6465,17 +6534,38 @@ def show_ai_multi_agent_scanner(client=None):
     result["Scan Time (IST)"] = _scan_stamp
     # Keep the enriched result available to the existing report/export pipeline.
     st.session_state["multi_agent_results"] = result
-    try:
-        st.session_state["multi_agent_csv"] = result.to_csv(index=False).encode("utf-8-sig")
-    except Exception:
-        pass
+    _csv_signature = (
+        str(st.session_state.get("ma_scan_job_id", "")),
+        len(result), tuple(result.columns),
+        st.session_state.get("ma_ai_apply_sig"), _scan_stamp,
+    )
+    if st.session_state.get("ma_csv_signature") != _csv_signature:
+        try:
+            st.session_state["multi_agent_csv"] = result.to_csv(index=False).encode("utf-8-sig")
+            st.session_state["ma_csv_signature"] = _csv_signature
+        except Exception:
+            pass
 
     # SIMPLE MAIN REPORT: compact screen view; the full result DataFrame remains untouched.
     st.subheader("📊 SIMPLE SCAN REPORT — QUICK VIEW")
     signal_counts = result.get("Final Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").value_counts()
+    compression_status = result.get(
+        "Early Compression Status", pd.Series("WAIT", index=result.index)
+    ).fillna("WAIT").astype(str).str.upper()
+    impulse_status = result.get(
+        "Impulse Status", pd.Series("WAIT", index=result.index)
+    ).fillna("WAIT").astype(str).str.upper()
     quick_metrics = st.columns(5)
-    for metric_col, metric_name in zip(quick_metrics, ("BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL", "WAIT")):
-        metric_col.metric(metric_name, int(signal_counts.get(metric_name, 0)))
+    quick_metrics[0].metric("BUY", int(signal_counts.get("BUY", 0)))
+    quick_metrics[1].metric("SELL", int(signal_counts.get("SELL", 0)))
+    quick_metrics[2].metric(
+        "EARLY COMPRESSION",
+        int(compression_status.isin(("PRE-BIG BUY WATCH", "PRE-BIG SELL WATCH")).sum()),
+    )
+    quick_metrics[3].metric(
+        "IMPULSE", int(impulse_status.str.contains("IMPULSE", regex=False).sum())
+    )
+    quick_metrics[4].metric("WAIT", int(signal_counts.get("WAIT", 0)))
     quick_filter = st.selectbox(
         "Quick filter", ["ALL", "BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL", "WAIT", "NO DATA"],
         key="ma_simple_report_filter_v1",
@@ -6891,7 +6981,7 @@ def show_ai_multi_agent_scanner(client=None):
         _show_blink_score_table(view[summary_cols].head(300), score_col="Best Stock Score", threshold=80)
 
         st.caption("CSV/Excel include all 51 timeframe-agent outputs, the Real AI Brain fields and the 18th Best Stock Analyst report and each agent reason. 5M PRE-BIG fields are calculated in the core scan; 20M early-movement fields need the optional 1M scan.")
-        st.caption("Signal Time = latest completed 15M candle close (IST). Entry = 15M close. Stop Loss = 1.5 × 15M ATR; shown only for BUY/SELL and PRE-BIG signals.")
+        st.caption("Signal Time = latest completed 15M candle close (IST). Entry = 5M confirmation close. Stop Loss = 1.5 × 15M ATR; shown only for BUY/SELL and PRE-BIG signals.")
 
     file_stamp = info.get("file_stamp", datetime.now(IST).strftime("%Y%m%d_%H%M%S"))
     if st.session_state.get("multi_agent_csv"):
