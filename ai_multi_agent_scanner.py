@@ -789,21 +789,21 @@ def _refresh_live_signal_prices():
 
 
 def _render_live_volume_expansion_panel():
-    """Display completed 5M/15M/1H candles with volume >= 2x prior 20-bar average."""
-    st.markdown("#### 🔊 LIVE HIGH VOLUME STOCKS — RVOL ≥ 2.0x")
+    """Display completed 5M/15M/1H candles with volume >= 5x prior 20-bar average."""
+    st.markdown("#### 🔊 BIG MOVE VOLUME CONFIRMATION — RVOL ≥ 5.0x")
     vol = _load_volume_expansion_events()
     if vol.empty:
-        st.info("2x లేదా అంతకంటే ఎక్కువ Relative Volume ఉన్న completed-candle signals ఇంకా save కాలేదు. Fresh scan run చేయండి.")
+        st.info("5x లేదా అంతకంటే ఎక్కువ Relative Volume ఉన్న completed-candle signals ఇంకా save కాలేదు. Fresh scan run చేయండి.")
         return
     vol = vol.copy()
     vol["Signal Time (IST)"] = pd.to_datetime(vol["signal_time_ist"], errors="coerce", utc=True).dt.tz_convert(IST).dt.strftime("%Y-%m-%d %H:%M:%S IST")
     vol = vol.rename(columns={"symbol":"Stock", "timeframe":"Timeframe", "direction":"Candle Direction",
         "candle_volume":"Candle Volume", "average_volume":"Average Volume (20)",
         "rvol":"RVOL", "last_price":"LTP"})
-    vol["Volume Signal"] = np.where(vol["Candle Direction"].eq("BUY"), "BUY VOLUME WATCH", "SELL VOLUME WATCH")
+    vol["Volume Signal"] = np.select([vol["Candle Direction"].eq("BUY"), vol["Candle Direction"].eq("SELL")], ["5X UP CANDLE CONFIRMED", "5X DOWN CANDLE CONFIRMED"], default="5X VOLUME — WAIT FOR DIRECTION")
     cols = ["Stock", "Timeframe", "LTP", "Candle Direction", "Candle Volume", "Average Volume (20)", "RVOL", "Volume Signal", "Signal Time (IST)"]
     st.dataframe(vol[cols].head(150), hide_index=True, **_stretch())
-    st.caption("Alert threshold: completed candle volume ≥ 2.0 × average of the previous 20 completed candles. RVOL 2.0–2.99x = strong; ≥3x = extreme. Candle-body direction is a watch only, not proof of executed buying/selling.")
+    st.caption("5X rule: completed candle volume ≥ 5.0 × average volume of the previous 20 completed candles. UP/DOWN label uses completed candle body direction (Close > Open / Close < Open); it confirms directional candle + abnormal volume, not institutional net buying/selling or a guaranteed continuation.")
 
 
 def _render_live_dashboard_body():
@@ -821,6 +821,8 @@ def _render_live_dashboard_body():
     with st.expander("📊 LIVE STOCK BOARDS + PINE 15M LIQUIDITY DETAILS", expanded=False):
         _render_live_stock_boards()
         _render_pine_15m_liquidity_panel()
+        _render_live_liquidity_sweep_panel()
+        _render_live_volume_expansion_panel()
     if events.empty:
         cols = st.columns(4)
         for col, label in zip(cols, ("Active Signals", "Fresh Signals", "Breakout Events", "Tracked Stocks")):
@@ -4833,7 +4835,7 @@ def _load_latest_prescan_to_local_job(universe, batch_size=50, period="59d"):
 # Then apply the 4 small edits listed in the chat reply.
 # =====================================================================
 
-BIG_VOL_RVOL_MIN = 2.0        # alert threshold: >=2x prior 20 completed candles
+BIG_VOL_RVOL_MIN = 5.0        # confirmation threshold: >=5x prior 20 completed candles
 LIQ_NEAR_PCT = 0.5            # "near liquidity" = within 0.5% of the level
 BIG_MOVE_MIN_SCORE = 50       # minimum screening score to cache a big-move stock
 
@@ -5863,9 +5865,8 @@ def _render_live_stock_boards():
         volume_board["20-Candle Avg Volume"] = pd.to_numeric(volume_board["average_volume"], errors="coerce")
         volume_board["LTP"] = pd.to_numeric(volume_board["last_price"], errors="coerce")
         volume_board["Signal Time (IST)"] = _hhmmss(volume_board["signal_time_ist"])
-        volume_board["Volume Strength"] = np.select(
-            [volume_board["RVOL"] >= 3.0, volume_board["RVOL"] >= 2.0],
-            ["EXTREME ≥3x", "STRONG ≥2x"], default="STRONG ≥2x"
+        volume_board["Volume Strength"] = np.where(
+            volume_board["RVOL"] >= 5.0, "5X VOLUME CONFIRMED", "BELOW 5X — NOT CONFIRMED"
         )
         volume_board = volume_board.sort_values(["RVOL", "signal_time_ist"], ascending=[False, False])
         volume_cols = ["symbol", "timeframe", "direction", "LTP", "Candle Volume",
@@ -5889,7 +5890,7 @@ def _render_live_stock_boards():
                 st.caption("No fresh SELL-volume rows.")
             else:
                 st.dataframe(sell_vol[volume_cols].head(100), hide_index=True, **_stretch())
-        st.caption("RVOL = current completed candle volume ÷ previous 20 completed candles' average volume. This is abnormal activity, not confirmed net buying/selling.")
+        st.caption("Only RVOL ≥ 5.0x is stored. UP/DOWN follows the completed candle body direction; this is a 5X volume + candle-direction confirmation, not proof of institutional order flow or guaranteed price continuation.")
 
     # Dedicated early-movement / breakout board: keep WATCH separate from confirmed entries.
     st.markdown("#### 🚀 BIG BUY / BIG SELL WATCH + BREAKOUT WATCH")
@@ -6632,7 +6633,7 @@ def show_ai_multi_agent_scanner(client=None):
             st.dataframe(big_view[big_cols].head(200), hide_index=True, **_stretch())
         else:
             st.info("ప్రస్తుతం qualifying Big Buy / Big Sell / volume expansion / pre-big setup లేదు.")
-        st.caption("గమనిక: ఈ version‌లో Big Volume Class 2.0x నుంచి BIG VOLUME, 3.0x నుంచి EXTREME VOLUMEగా label చేస్తుంది. ఇవి screening labels మాత్రమే; probability కాదు.")
+        st.caption("గమనిక: BIG VOLUME event కోసం RVOL కనీసం 5.0x ఉండాలి. UP/DOWN candle-body direction ఆధారంగా చూపబడుతుంది; ఇది guaranteed continuation కాదు.")
 
     with liquidity_tab:
         st.markdown("#### 💧 BUY-SIDE / SELL-SIDE LIQUIDITY — LEVEL + SWEEP + TIME")
