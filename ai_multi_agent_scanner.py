@@ -813,12 +813,14 @@ def _render_live_dashboard_body():
     events, snapshots = _load_live_signal_events()
     st.subheader("📡 LIVE MARKET DASHBOARD")
     st.caption("Dashboard refresh: 60 seconds • Independent 1M liquidity-touch polling (nearest 100 saved levels) • Full Big Move scan remains separate")
-    _render_live_liquidity_touch_monitor(liquidity_refresh)
+    with st.expander("💧 LIVE LIQUIDITY TOUCH MONITOR", expanded=False):
+        _render_live_liquidity_touch_monitor(liquidity_refresh)
     if refresh_result.get("error"):
         st.warning(f"Yahoo price update issue: {refresh_result['error']}. Last saved prices are retained and labelled by age.")
 
-    _render_live_stock_boards()
-    _render_pine_15m_liquidity_panel()
+    with st.expander("📊 LIVE STOCK BOARDS + PINE 15M LIQUIDITY DETAILS", expanded=False):
+        _render_live_stock_boards()
+        _render_pine_15m_liquidity_panel()
     if events.empty:
         cols = st.columns(4)
         for col, label in zip(cols, ("Active Signals", "Fresh Signals", "Breakout Events", "Tracked Stocks")):
@@ -878,47 +880,48 @@ def _render_live_dashboard_body():
               "stop_price": "Stop Loss", "target_price": "Target (1:1.5)",
               "current_price": "Current Price", "outcome": "Result",
               "created_at_ist": "Detected Time (IST)", "status": "Event Status"}
-    st.markdown("#### 🔴 LIVE BUY / SELL / SWEEP SIGNALS")
-    live_signal_rows = active[active["signal_type"].astype(str).str.upper().str.contains(
-        r"^(BUY|SELL|SWEEP UP|SWEEP DOWN)", regex=True, na=False
-    )].copy()
-    if live_signal_rows.empty:
-        st.caption("ప్రస్తుతం Active BUY / SELL / SWEEP UP / SWEEP DOWN signals లేవు.")
-    else:
-        st.dataframe(live_signal_rows[display_cols].head(150).rename(columns=labels),
-                     hide_index=True, **_stretch())
+    with st.expander("📋 LIVE SIGNAL TABLES + PRICE TRACKING", expanded=False):
+        st.markdown("#### 🔴 LIVE BUY / SELL / SWEEP SIGNALS")
+        live_signal_rows = active[active["signal_type"].astype(str).str.upper().str.contains(
+            r"^(BUY|SELL|SWEEP UP|SWEEP DOWN)", regex=True, na=False
+        )].copy()
+        if live_signal_rows.empty:
+            st.caption("ప్రస్తుతం Active BUY / SELL / SWEEP UP / SWEEP DOWN signals లేవు.")
+        else:
+            st.dataframe(live_signal_rows[display_cols].head(150).rename(columns=labels),
+                         hide_index=True, **_stretch())
 
-    st.markdown("#### 🟢 FRESH SIGNALS")
-    if fresh.empty:
-        st.caption("No signal detected in the last 5 minutes.")
-    else:
-        st.dataframe(fresh[display_cols].rename(columns=labels).head(100), hide_index=True, **_stretch())
+        st.markdown("#### 🟢 FRESH SIGNALS")
+        if fresh.empty:
+            st.caption("No signal detected in the last 5 minutes.")
+        else:
+            st.dataframe(fresh[display_cols].rename(columns=labels).head(100), hide_index=True, **_stretch())
 
-    st.markdown("#### ⚡ EXISTING BREAKOUT / BREAKDOWN STOCKS")
-    if existing_breakouts.empty:
-        st.caption("No confirmed breakout / breakdown event has been recorded yet.")
-    else:
-        st.dataframe(existing_breakouts[display_cols].rename(columns=labels).head(150), hide_index=True, **_stretch())
+        st.markdown("#### ⚡ EXISTING BREAKOUT / BREAKDOWN STOCKS")
+        if existing_breakouts.empty:
+            st.caption("No confirmed breakout / breakdown event has been recorded yet.")
+        else:
+            st.dataframe(existing_breakouts[display_cols].rename(columns=labels).head(150), hide_index=True, **_stretch())
 
-    st.markdown("#### 📈 ALL RECENT SIGNALS + PRICE TRACKING")
-    recent = events.head(150).copy()
-    if snapshots.empty:
-        st.caption("Price snapshots will populate when Yahoo 1M candles become available at the 1/5/10/15/30-minute checkpoints.")
-    else:
-        snap_view = snapshots[snapshots["event_id"].isin(recent["event_id"])].copy()
-        if not snap_view.empty:
-            pivot = snap_view.pivot_table(index="event_id", columns="elapsed_minutes", values="price", aggfunc="last")
-            pivot.columns = [f"Price +{int(c)}m" for c in pivot.columns]
-            recent = recent.merge(pivot, left_on="event_id", right_index=True, how="left")
-    track_cols = ["symbol", "signal_type", "signal_price", "stop_price", "target_price",
-                  "current_price", "Price Change %", "outcome", "Signal Age", "Price Data Status"] + [c for c in recent.columns if c.startswith("Price +")]
-    st.dataframe(recent[track_cols].rename(columns=labels), hide_index=True, **_stretch())
+        st.markdown("#### 📈 ALL RECENT SIGNALS + PRICE TRACKING")
+        recent = events.head(150).copy()
+        if snapshots.empty:
+            st.caption("Price snapshots will populate when Yahoo 1M candles become available at the 1/5/10/15/30-minute checkpoints.")
+        else:
+            snap_view = snapshots[snapshots["event_id"].isin(recent["event_id"])].copy()
+            if not snap_view.empty:
+                pivot = snap_view.pivot_table(index="event_id", columns="elapsed_minutes", values="price", aggfunc="last")
+                pivot.columns = [f"Price +{int(c)}m" for c in pivot.columns]
+                recent = recent.merge(pivot, left_on="event_id", right_index=True, how="left")
+        track_cols = ["symbol", "signal_type", "signal_price", "stop_price", "target_price",
+                      "current_price", "Price Change %", "outcome", "Signal Age", "Price Data Status"] + [c for c in recent.columns if c.startswith("Price +")]
+        st.dataframe(recent[track_cols].rename(columns=labels), hide_index=True, **_stretch())
 
-    with st.expander("Signal event detail — candle time and snapshot timestamps"):
-        detail_cols = ["symbol", "signal_type", "signal_time_ist", "created_at_ist", "yahoo_symbol",
-                       "stop_price", "target_price", "risk_reward", "outcome", "outcome_time_ist", "data_status", "status"]
-        st.dataframe(events[detail_cols].head(100), hide_index=True, **_stretch())
-        st.caption("Signal candle time is the completed 15M candle timestamp from V18. Detected Time is when this scanner run first recorded the event; 1/5/10/15/30-minute tracking is measured from Detected Time.")
+        with st.expander("Signal event detail — candle time and snapshot timestamps"):
+            detail_cols = ["symbol", "signal_type", "signal_time_ist", "created_at_ist", "yahoo_symbol",
+                           "stop_price", "target_price", "risk_reward", "outcome", "outcome_time_ist", "data_status", "status"]
+            st.dataframe(events[detail_cols].head(100), hide_index=True, **_stretch())
+            st.caption("Signal candle time is the completed 15M candle timestamp from V18. Detected Time is when this scanner run first recorded the event; 1/5/10/15/30-minute tracking is measured from Detected Time.")
     st.caption(f"Last dashboard refresh: {datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S IST')} • Updated event rows: {refresh_result.get('updated', 0)} • Yahoo symbols requested: {refresh_result.get('symbols', 0)}")
     st.divider()
 
@@ -6546,52 +6549,160 @@ def show_ai_multi_agent_scanner(client=None):
         except Exception:
             pass
 
-    # SIMPLE MAIN REPORT: compact screen view; the full result DataFrame remains untouched.
-    st.subheader("📊 SIMPLE SCAN REPORT — QUICK VIEW")
-    signal_counts = result.get("Final Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").value_counts()
-    compression_status = result.get(
-        "Early Compression Status", pd.Series("WAIT", index=result.index)
-    ).fillna("WAIT").astype(str).str.upper()
-    impulse_status = result.get(
-        "Impulse Status", pd.Series("WAIT", index=result.index)
-    ).fillna("WAIT").astype(str).str.upper()
-    quick_metrics = st.columns(5)
-    quick_metrics[0].metric("BUY", int(signal_counts.get("BUY", 0)))
-    quick_metrics[1].metric("SELL", int(signal_counts.get("SELL", 0)))
-    quick_metrics[2].metric(
-        "EARLY COMPRESSION",
-        int(compression_status.isin(("PRE-BIG BUY WATCH", "PRE-BIG SELL WATCH")).sum()),
+    # FIVE-SECTION DASHBOARD: concise first view; full result DataFrame and exports remain untouched.
+    st.subheader("📊 SCAN DASHBOARD — 5 CLEAR SECTIONS")
+    st.caption(
+        "ముఖ్యమైన Signals మాత్రమే ముందుగా చూపిస్తాయి. Detailed Agent / AI / diagnostics reports కింద expandable రూపంలో ఉన్నాయి. "
+        "Dashboard display మాత్రమే మార్చబడింది; scan formulas, 17 agents, AI Brain, SQLite memory, event capture మరియు exports మార్చబడలేదు."
     )
-    quick_metrics[3].metric(
-        "IMPULSE", int(impulse_status.str.contains("IMPULSE", regex=False).sum())
-    )
-    quick_metrics[4].metric("WAIT", int(signal_counts.get("WAIT", 0)))
-    quick_filter = st.selectbox(
-        "Quick filter", ["ALL", "BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL", "WAIT", "NO DATA"],
-        key="ma_simple_report_filter_v1",
-    )
-    quick_view = result.copy()
-    if quick_filter != "ALL":
-        quick_view = quick_view[quick_view["Final Signal"].astype(str) == quick_filter]
-    quick_sort_cols = [c for c in ("Best Stock Score", "Confirmation Strength %") if c in quick_view.columns]
-    if quick_sort_cols:
-        quick_view = quick_view.sort_values(quick_sort_cols, ascending=[False] * len(quick_sort_cols))
-    quick_cols = [c for c in [
-        "Symbol", "Universe", "Final Signal", "Direction Movement",
-        "Primary Direction Confirmation", "Best Stock Score", "Last Price", "Entry Price",
-        "Stop Loss", "Big Move V2 Direction", "Big Move V2 Score",
-        "Liquidity State", "Upside Sweep", "Downside Sweep",
-        "Buy-side Liquidity", "Sell-side Liquidity", "Big Volume Class", "Big Volume Side",
-        "5M RVOL", "15M RVOL", "5M", "15M", "1H",
-        "Early Compression Status", "Early Compression Direction", "Early Compression Score",
-        "Early Compression Volume Build", "Impulse Status", "Impulse Direction", "Impulse Score",
-        "Impulse ATR Move", "Impulse RVOL", "Impulse Stage", "Extended Move Warning",
-        "Signal Time (IST)", "Scan Time (IST)", "Best Stock Reason",
-    ] if c in quick_view.columns]
-    st.caption("5M = primary trigger • 15M = direction confirmation • 1H = context. PRE-BIG = early watch, not confirmed. Order-book depth is not included; Yahoo Finance OHLCV is the only market-data source.")
-    _show_blink_score_table(quick_view[quick_cols].head(300), score_col="Best Stock Score", threshold=80)
 
-    with st.expander("🔎 ADVANCED REPORTS — LIQUIDITY, SWEEPS, AI, BIG MOVE & AGENT DETAILS", expanded=False):
+    _quality = result.get("Data Quality", pd.Series("FAIL", index=result.index)).fillna("FAIL").astype(str).str.strip().str.upper()
+    _pass = result.loc[_quality.eq("PASS")].copy()
+    _final = _pass.get("Final Signal", pd.Series("WAIT", index=_pass.index)).fillna("WAIT").astype(str).str.strip().str.upper()
+    _buy_count = int(_final.eq("BUY").sum())
+    _sell_count = int(_final.eq("SELL").sum())
+    _prebig_status = _pass.get("PRE-BIG Status", pd.Series("WAIT", index=_pass.index)).fillna("WAIT").astype(str).str.upper()
+    _prebuy_count = int(_prebig_status.isin(("PRE-BIG BULLISH WATCH", "BULLISH BREAKOUT CONFIRMED")).sum())
+    _presell_count = int(_prebig_status.isin(("PRE-BIG BEARISH WATCH", "BEARISH BREAKDOWN CONFIRMED")).sum())
+    _wait_count = int(_final.eq("WAIT").sum())
+    _fail_count = int((~_quality.eq("PASS")).sum())
+
+    final_tab, big_tab, liquidity_tab, reversal_tab, summary_tab = st.tabs([
+        "1️⃣ FINAL BUY / SELL", "2️⃣ BIG BUY / BIG SELL", "3️⃣ LIQUIDITY",
+        "4️⃣ REVERSAL", "5️⃣ SCAN SUMMARY",
+    ])
+
+    with final_tab:
+        st.markdown("#### 🎯 FINAL BUY / SELL — DATA QUALITY PASS మాత్రమే")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("FINAL BUY", _buy_count)
+        m2.metric("FINAL SELL", _sell_count)
+        m3.metric("DATA QUALITY FAIL", _fail_count)
+        final_view = _pass.loc[_final.isin(("BUY", "SELL"))].copy()
+        final_cols = [c for c in [
+            "Symbol", "Final Signal", "Action Signal", "Last Price", "Entry Price",
+            "Stop Loss", "Target Price", "1H→5M Confirmation", "1H→5M Signal",
+            "1H→5M Confirm RVOL", "5M", "15M", "1H", "Best Stock Score",
+            "Confirmation Strength %", "Signal Time (IST)", "Data Quality",
+        ] if c in final_view.columns]
+        if not final_view.empty:
+            sort_cols = [c for c in ("Best Stock Score", "Confirmation Strength %") if c in final_view.columns]
+            if sort_cols:
+                final_view = final_view.sort_values(sort_cols, ascending=[False] * len(sort_cols))
+            st.dataframe(final_view[final_cols].head(200), hide_index=True, **_stretch())
+        else:
+            st.info("ప్రస్తుతం Data Quality PASS + strict 1H liquidity / completed 5M confirmation ఉన్న FINAL BUY / SELL లేదు. WAIT సరైన ఫలితం.")
+        st.caption("Final BUY/SELL అనేది strict V18 gate ప్రకారం మాత్రమే. PRE-BIG, SWEEP, BREAKOUT WATCHలను confirmed entryగా చూపించము.")
+
+    with big_tab:
+        st.markdown("#### 🚀 BIG BUY / BIG SELL — VOLUME + PRE-MOVE + IMPULSE")
+        big = _pass.copy()
+        _big_direction = big.get("Big Move V2 Direction", pd.Series("WAIT", index=big.index)).fillna("WAIT").astype(str).str.upper()
+        _big_side = big.get("Big Volume Side", pd.Series("WAIT", index=big.index)).fillna("WAIT").astype(str).str.upper()
+        _big_class = big.get("Big Volume Class", pd.Series("NORMAL", index=big.index)).fillna("NORMAL").astype(str).str.upper()
+        _advanced = big.get("Advanced Big Move", pd.Series("WAIT", index=big.index)).fillna("WAIT").astype(str).str.upper()
+        _prebig = big.get("PRE-BIG Status", pd.Series("WAIT", index=big.index)).fillna("WAIT").astype(str).str.upper()
+        _impulse = big.get("Impulse Status", pd.Series("WAIT", index=big.index)).fillna("WAIT").astype(str).str.upper()
+        _big_mask = (
+            _big_direction.isin(("UP", "DOWN"))
+            | _big_class.isin(("BIG VOLUME", "EXTREME VOLUME"))
+            | _advanced.isin(("PRE-BIG WATCH", "BREAKOUT DETECTED", "BREAKDOWN DETECTED", "BUY CONFIRMED", "SELL CONFIRMED", "FALSE BREAKOUT RISK"))
+            | _prebig.isin(("PRE-BIG BULLISH WATCH", "PRE-BIG BEARISH WATCH", "BULLISH BREAKOUT CONFIRMED", "BEARISH BREAKDOWN CONFIRMED"))
+            | _impulse.str.contains("IMPULSE", regex=False)
+        )
+        big_view = big.loc[_big_mask].copy()
+        big_cols = [c for c in [
+            "Symbol", "Final Signal", "Big Move V2 Direction", "Big Move V2 Score",
+            "Big Move V2 Reason", "Big Volume Class", "Big Volume Side", "Big Volume RVOL",
+            "Advanced Big Move", "Big Move Direction", "Big Move Score", "Big Move RVOL",
+            "PRE-BIG Status", "PRE-BIG Direction", "PRE-BIG Score", "Impulse Status",
+            "Impulse Direction", "Impulse Score", "Last Price", "5M", "15M", "1H",
+            "Signal Time (IST)",
+        ] if c in big_view.columns]
+        if not big_view.empty:
+            if "Big Move V2 Score" in big_view.columns:
+                big_view = big_view.sort_values("Big Move V2 Score", ascending=False)
+            st.dataframe(big_view[big_cols].head(200), hide_index=True, **_stretch())
+        else:
+            st.info("ప్రస్తుతం qualifying Big Buy / Big Sell / volume expansion / pre-big setup లేదు.")
+        st.caption("గమనిక: ఈ version‌లో Big Volume Class 2.0x నుంచి BIG VOLUME, 3.0x నుంచి EXTREME VOLUMEగా label చేస్తుంది. ఇవి screening labels మాత్రమే; probability కాదు.")
+
+    with liquidity_tab:
+        st.markdown("#### 💧 BUY-SIDE / SELL-SIDE LIQUIDITY — LEVEL + SWEEP + TIME")
+        liq = _pass.copy()
+        _has_liq = pd.Series(False, index=liq.index)
+        for _c in ("Buy-side Liquidity", "Sell-side Liquidity", "1H Buy-side Liquidity", "1H Sell-side Liquidity"):
+            if _c in liq.columns:
+                _has_liq |= pd.to_numeric(liq[_c], errors="coerce").notna()
+        _has_sweep = pd.Series(False, index=liq.index)
+        for _c in ("Upside Sweep", "Downside Sweep", "1H Upside Sweep", "1H Downside Sweep", "15M Upside Sweep", "15M Downside Sweep", "5M Upside Sweep", "5M Downside Sweep"):
+            if _c in liq.columns:
+                _has_sweep |= liq[_c].fillna("NO").astype(str).str.upper().eq("YES")
+        liq_view = liq.loc[_has_liq | _has_sweep].copy()
+        liq_cols = [c for c in [
+            "Symbol", "Last Price", "Liquidity State", "Buy-side Liquidity", "Buy-side Liquidity Time (IST)",
+            "Sell-side Liquidity", "Sell-side Liquidity Time (IST)", "Upside Sweep", "Upside Sweep Time (IST)",
+            "Downside Sweep", "Downside Sweep Time (IST)", "1H Buy-side Liquidity", "1H Buy-side Liquidity Time (IST)",
+            "1H Sell-side Liquidity", "1H Sell-side Liquidity Time (IST)", "1H Upside Sweep", "1H Upside Sweep Time (IST)",
+            "1H Downside Sweep", "1H Downside Sweep Time (IST)", "1H→5M Signal", "1H→5M Confirmation",
+            "1H→5M Confirm Candle Time (IST)", "1H→5M Confirm RVOL", "Signal Time (IST)",
+        ] if c in liq_view.columns]
+        if not liq_view.empty:
+            st.dataframe(liq_view[liq_cols].head(250), hide_index=True, **_stretch())
+        else:
+            st.info("Data Quality PASS ఉన్న stocks‌లో ప్రస్తుతం valid liquidity level / sweep event లేదు.")
+        st.caption("SWEEP UP = BUY-SIDE liquidity taken. SWEEP DOWN = SELL-SIDE liquidity taken. Sweep అనేది event మాత్రమే; అది స్వయంగా BUY/SELL entry కాదు.")
+
+    with reversal_tab:
+        st.markdown("#### 🔄 REVERSAL / STRUCTURE CHANGE — AMD + HH/HL + LH/LL")
+        rev = _pass.copy()
+        _amd_stage = rev.get("AMD Stage", pd.Series("NO AMD SETUP", index=rev.index)).fillna("NO AMD SETUP").astype(str).str.upper()
+        _amd_signal = rev.get("AMD Signal", pd.Series("WAIT", index=rev.index)).fillna("WAIT").astype(str).str.upper()
+        _liq_confirm = rev.get("1H→5M Confirmation", pd.Series("NOT CONFIRMED", index=rev.index)).fillna("NOT CONFIRMED").astype(str).str.upper()
+        _rev_mask = _amd_stage.ne("NO AMD SETUP") | _amd_signal.str.contains("REVERSAL|MANIPULATION|DISTRIBUTION|ACCUMULATION", regex=True) | _liq_confirm.eq("CONFIRMED")
+        _structure_cols = [c for c in rev.columns if c.endswith("HH_HL_Structure") or c.endswith("LH_LL_Structure")]
+        for _c in _structure_cols:
+            _rev_mask |= rev[_c].fillna("WAIT").astype(str).str.upper().isin(("BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL"))
+        rev_view = rev.loc[_rev_mask].copy()
+        rev_cols = [c for c in [
+            "Symbol", "Last Price", "Final Signal", "AMD Stage", "AMD Signal", "AMD Base High",
+            "AMD Base Low", "AMD RVOL", "AMD Reason", "1H→5M Early Signal",
+            "1H→5M Early Signal Time (IST)", "1H→5M Early Sweep Side", "1H→5M Signal",
+            "1H→5M Confirmation", "1H→5M Confirm Candle Time (IST)", "5M", "15M", "1H",
+            "Signal Time (IST)",
+        ] + _structure_cols if c in rev_view.columns]
+        if not rev_view.empty:
+            st.dataframe(rev_view[rev_cols].head(200), hide_index=True, **_stretch())
+        else:
+            st.info("ప్రస్తుతం AMD / structure-change / confirmed liquidity reversal setup లేదు.")
+        st.caption("AMD మరియు structure labels OHLCV ఆధారిత heuristic detections మాత్రమే; institutional orders లేదా reversal guarantee కాదు.")
+
+    with summary_tab:
+        st.markdown("#### 📋 SCAN SUMMARY — OVERALL STATUS")
+        s1, s2, s3, s4, s5 = st.columns(5)
+        s1.metric("Total Scanned", f"{len(result):,}")
+        s2.metric("Data Quality PASS", f"{len(_pass):,}")
+        s3.metric("BUY / SELL", f"{_buy_count} / {_sell_count}")
+        s4.metric("PRE-BIG", f"{_prebuy_count + _presell_count:,}")
+        s5.metric("WAIT", f"{_wait_count:,}")
+        st.caption(f"Data Quality FAIL / other: {_fail_count:,} • Universe: {info.get('universe', 'N/A')} • Completed: {info.get('completed_at', _scan_stamp)}")
+        _quality_cols = [c for c in ["Symbol", "Data Quality", "Data Quality Reason", "Market Regime", "Regime Strength", "Regime ADX"] if c in result.columns]
+        if _quality_cols:
+            with st.expander(f"Data Quality details ({_fail_count} FAIL / non-PASS)", expanded=False):
+                _quality_view = result.loc[~_quality.eq("PASS"), _quality_cols].copy()
+                if not _quality_view.empty:
+                    st.dataframe(_quality_view.head(200), hide_index=True, **_stretch())
+                else:
+                    st.success("All scanned rows passed the Data Quality gate.")
+        with st.expander("Scan job / SQLite memory details", expanded=False):
+            candle_count, scan_count, memory_symbols = _memory_stats()
+            sm1, sm2, sm3 = st.columns(3)
+            sm1.metric("SQLite Candles", f"{candle_count:,}")
+            sm2.metric("Saved Scan Rows", f"{scan_count:,}")
+            sm3.metric("Memory Symbols", f"{memory_symbols:,}")
+            st.caption(f"Local SQLite: {MEMORY_DB_PATH.name} • Auto Scan: {'ON' if st.session_state.get('ma_auto_scan', False) else 'OFF'} • Batches: {info.get('batches', 'N/A')} • Symbols: {info.get('source_symbols', 'N/A')}")
+
+    with st.expander("🔎 DETAILED REPORTS — LIQUIDITY, AI, BIG MOVE & AGENT DETAILS", expanded=False):
         candle_count, scan_count, memory_symbols = _memory_stats()
         mem_cols = st.columns(3)
         mem_cols[0].metric("SQLite Candles", f"{candle_count:,}")
@@ -7018,7 +7129,7 @@ def show_ai_multi_agent_scanner(client=None):
                 hide_index=True, **_stretch(),
             )
 
-    with st.expander("17 Agents + Real AI Brain — logic and limitations"):
+    with st.expander("🧠 DETAILED AGENT REPORTS — 17 Agents + Real AI Brain", expanded=False):
         st.write(
             "The first 17 agents are deterministic OHLCV rule engines on 5M, 15M and 1H candles; the partial final 15-minute 60M bar is excluded. "
             "The Real AI Brain is a separate supervised RandomForest model trained from saved 5M candles; "
