@@ -917,11 +917,18 @@ def _render_live_dashboard_body():
                       "current_price", "Price Change %", "outcome", "Signal Age", "Price Data Status"] + [c for c in recent.columns if c.startswith("Price +")]
         st.dataframe(recent[track_cols].rename(columns=labels), hide_index=True, **_stretch())
 
-        with st.expander("Signal event detail — candle time and snapshot timestamps"):
-            detail_cols = ["symbol", "signal_type", "signal_time_ist", "created_at_ist", "yahoo_symbol",
-                           "stop_price", "target_price", "risk_reward", "outcome", "outcome_time_ist", "data_status", "status"]
-            st.dataframe(events[detail_cols].head(100), hide_index=True, **_stretch())
-            st.caption("Signal candle time is the completed 15M candle timestamp from V18. Detected Time is when this scanner run first recorded the event; 1/5/10/15/30-minute tracking is measured from Detected Time.")
+        # Streamlit does not allow an expander inside another expander. Keep the
+        # detail report inside the existing LIVE SIGNAL TABLES expander as a
+        # normal subsection so all timestamps remain available without nesting.
+        st.markdown("#### 🕒 SIGNAL EVENT DETAIL — CANDLE TIME & SNAPSHOT TIMESTAMPS")
+        detail_cols = ["symbol", "signal_type", "signal_time_ist", "created_at_ist", "yahoo_symbol",
+                       "stop_price", "target_price", "risk_reward", "outcome", "outcome_time_ist", "data_status", "status"]
+        available_detail_cols = [c for c in detail_cols if c in events.columns]
+        if available_detail_cols:
+            st.dataframe(events[available_detail_cols].head(100), hide_index=True, **_stretch())
+        else:
+            st.caption("Signal event detail is not available in the current event schema.")
+        st.caption("Signal candle time is the completed 15M candle timestamp from V18. Detected Time is when this scanner run first recorded the event; 1/5/10/15/30-minute tracking is measured from Detected Time.")
     st.caption(f"Last dashboard refresh: {datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S IST')} • Updated event rows: {refresh_result.get('updated', 0)} • Yahoo symbols requested: {refresh_result.get('symbols', 0)}")
     st.divider()
 
