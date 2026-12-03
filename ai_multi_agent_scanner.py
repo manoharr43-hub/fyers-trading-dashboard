@@ -25,6 +25,7 @@ requirements.txt:
 """
 
 import io
+import logging
 import html
 import json
 import copy
@@ -52,11 +53,18 @@ try:
 except Exception:
     yf = None
 
+_LOGGER = logging.getLogger("nse_ai_pro_v18")
+
 IST = ZoneInfo("Asia/Kolkata")
 SESSION_OPEN = pd.Timedelta(hours=9, minutes=15)
 SESSION_CLOSE = pd.Timedelta(hours=15, minutes=30)
-# NSE 2026 equity holidays. Update this set when NSE publishes each new calendar.
-# Source: NSE India - Market Timings & Holidays (2026 Equities calendar).
+# NSE equity weekday closures. 2026 dates are checked against NSE circular
+# NSE/CMTR/71775 plus the 15-Jan-2026 Maharashtra election addendum.
+# As of 03-Dec-2026, the official 2027 equity holiday circular was not available;
+# do NOT synthesize lunar/religious dates. Add 2027 dates only after NSE publishes them.
+NSE_HOLIDAY_CALENDAR_LAST_VERIFIED = "2026-12-03"
+NSE_HOLIDAYS_2027 = set()  # intentionally empty pending official NSE circular
+NSE_SPECIAL_SESSIONS = {"2026-11-08": "MUHURAT — special Sunday session; timings require NSE circular"}
 NSE_HOLIDAYS = {
     "2026-01-15", "2026-01-26", "2026-03-03", "2026-03-26",
     "2026-03-31", "2026-04-03", "2026-04-14", "2026-05-01",
@@ -176,13 +184,15 @@ def _memory_connect():
                         target_price REAL,
                         outcome TEXT DEFAULT 'PENDING',
                         outcome_time_ist TEXT,
-                        risk_reward REAL DEFAULT 1.5
+                        risk_reward REAL DEFAULT 1.5,
+                        stage TEXT DEFAULT 'STAGE 2'
                     )""")
                     # Safe additive migration: old SQLite databases keep all existing rows.
                     signal_columns = {r[1] for r in conn.execute("PRAGMA table_info(signal_events)").fetchall()}
                     for col_name, col_type in (("stop_price", "REAL"), ("target_price", "REAL"),
                                                ("outcome", "TEXT DEFAULT 'PENDING'"),
-                                               ("outcome_time_ist", "TEXT"), ("risk_reward", "REAL DEFAULT 1.5")):
+                                               ("outcome_time_ist", "TEXT"), ("risk_reward", "REAL DEFAULT 1.5"),
+                                               ("stage", "TEXT DEFAULT 'STAGE 2'")):
                         if col_name not in signal_columns:
                             conn.execute(f"ALTER TABLE signal_events ADD COLUMN {col_name} {col_type}")
                     conn.execute("""CREATE TABLE IF NOT EXISTS signal_price_snapshots (
@@ -637,7 +647,7 @@ def _load_live_signal_events(limit=10000):
             events = pd.read_sql_query("""SELECT event_id,event_key,symbol,yahoo_symbol,
                 signal_type,direction,signal_price,signal_time_ist,created_at_ist,
                 current_price,current_price_time_ist,data_status,status,stop_price,target_price,
-                outcome,outcome_time_ist,risk_reward
+                outcome,outcome_time_ist,risk_reward,stage
                 FROM signal_events ORDER BY created_at_ist DESC LIMIT ?""", conn, params=(int(limit),))
             snapshots = pd.read_sql_query("""SELECT event_id,elapsed_minutes,price,
                 price_time_ist,change_pct FROM signal_price_snapshots
@@ -652,12 +662,13 @@ def _refresh_live_signal_prices():
     global _LIVE_PRICE_LAST_REFRESH_MONOTONIC
     if yf is None:
         return {"updated": 0, "error": None, "symbols": 0, "skipped": True}
+    now = datetime.now(IST)
+    if not _is_market_hours(now):
+        return {"updated": 0, "error": None, "symbols": 0, "skipped": True, "reason": "NSE market closed"}
     with _LIVE_PRICE_REFRESH_LOCK:
         monotonic_now = time.monotonic()
         if monotonic_now - _LIVE_PRICE_LAST_REFRESH_MONOTONIC < 55:
             return {"updated": 0, "error": None, "symbols": 0, "skipped": True}
-        _LIVE_PRICE_LAST_REFRESH_MONOTONIC = monotonic_now
-    now = datetime.now(IST)
     cutoff = (now - pd.Timedelta(minutes=LIVE_EVENT_MAX_AGE_MINUTES)).isoformat(timespec="seconds")
     with _memory_connect() as conn:
         active = pd.read_sql_query("""SELECT event_id,symbol,yahoo_symbol,signal_price,signal_time_ist,created_at_ist,direction,stop_price,target_price
@@ -687,6 +698,11 @@ def _refresh_live_signal_prices():
             if not _YF_LOCK.acquire(timeout=3):
                 return {"updated": updated, "error": None, "symbols": len(tickers), "skipped": True}
             try:
+                with _LIVE_PRICE_REFRESH_LOCK:
+                    acquired_at = time.monotonic()
+                    if acquired_at - _LIVE_PRICE_LAST_REFRESH_MONOTONIC < 55:
+                        return {"updated": updated, "error": None, "symbols": len(tickers), "skipped": True}
+                    _LIVE_PRICE_LAST_REFRESH_MONOTONIC = acquired_at
                 data = yf.download(
                     tickers=list(batch), period="1d", interval="1m",
                     auto_adjust=False, actions=False, progress=False,
@@ -955,6 +971,8 @@ def _is_market_hours(now=None):
     else:
         now = now.astimezone(IST)
     if now.weekday() >= 5 or now.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
+        return False
+    if now.year == 2027 and now.strftime("%Y-%m-%d") in NSE_HOLIDAYS_2027:
         return False
     return (now.hour, now.minute) >= (9, 15) and (now.hour, now.minute) < (15, 30)
 
@@ -1344,6 +1362,69 @@ def _liquidity_levels_and_sweeps(df, lookback=30, timeframe_minutes=15):
     }
 
 
+def _same_session_frame(frame, lookback=None):
+    """Return only candles from the latest local trading date; never mix overnight sessions."""
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return pd.DataFrame() if frame is None else frame.copy()
+    d = frame.copy()
+    if "Time" in d.columns:
+        t = pd.to_datetime(d["Time"], errors="coerce")
+        if getattr(t.dt, "tz", None) is not None:
+            t = t.dt.tz_convert(IST)
+        d["_session_date"] = t.dt.date
+        d = d.dropna(subset=["_session_date"])
+        if d.empty:
+            return d.drop(columns=["_session_date"], errors="ignore")
+        d = d[d["_session_date"] == d["_session_date"].iloc[-1]].drop(columns=["_session_date"])
+    if lookback:
+        d = d.tail(int(lookback))
+    return d.reset_index(drop=True)
+
+
+def _wilder_rma(series, length):
+    """TradingView ta.rma: SMA seed, then Wilder recursive smoothing."""
+    values = pd.to_numeric(pd.Series(series), errors="coerce")
+    out = pd.Series(np.nan, index=values.index, dtype=float)
+    n = int(length)
+    if n <= 0 or len(values) < n:
+        return out
+    first = values.iloc[:n]
+    if first.notna().all():
+        out.iloc[n - 1] = float(first.mean())
+    for i in range(n, len(values)):
+        prev = out.iloc[i - 1]
+        cur = values.iloc[i]
+        if pd.notna(prev) and pd.notna(cur):
+            out.iloc[i] = (float(prev) * (n - 1) + float(cur)) / n
+    return out
+
+
+def _same_slot_rvol(frame, min_samples=3, max_sessions=20):
+    """Current 5M volume / prior-session volume for the identical clock slot."""
+    try:
+        if not isinstance(frame, pd.DataFrame) or not {"Time", "Volume"}.issubset(frame.columns):
+            return 0.0, 0, 0.0
+        d = frame[["Time", "Volume"]].copy()
+        d["Time"] = pd.to_datetime(d["Time"], errors="coerce")
+        if getattr(d["Time"].dt, "tz", None) is not None:
+            d["Time"] = d["Time"].dt.tz_convert(IST)
+        d["Volume"] = pd.to_numeric(d["Volume"], errors="coerce")
+        d = d.dropna().sort_values("Time").drop_duplicates("Time", keep="last")
+        if len(d) < 2:
+            return 0.0, 0, 0.0
+        latest = d.iloc[-1]
+        slot = latest["Time"].strftime("%H:%M")
+        day = latest["Time"].date()
+        prior = d[(d["Time"].dt.strftime("%H:%M") == slot) & (d["Time"].dt.date < day)]
+        days = sorted(prior["Time"].dt.date.unique())[-int(max_sessions):]
+        prior = prior[prior["Time"].dt.date.isin(days)]
+        baseline = float(prior["Volume"].mean()) if len(prior) else 0.0
+        rvol = float(latest["Volume"]) / baseline if baseline > 0 and len(prior) >= min_samples else 0.0
+        return rvol, int(len(prior)), baseline
+    except Exception:
+        return 0.0, 0, 0.0
+
+
 def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=0.15):
     """Python port of the supplied Pine v6 15M pivot/equal-level/sweep rules.
 
@@ -1380,7 +1461,7 @@ def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=
     prev_close = d["Close"].shift(1)
     tr = pd.concat([(d["High"]-d["Low"]), (d["High"]-prev_close).abs(),
                     (d["Low"]-prev_close).abs()], axis=1).max(axis=1)
-    atr_series = tr.ewm(alpha=1.0/atr_len, adjust=False, min_periods=atr_len).mean()
+    atr_series = _wilder_rma(tr, atr_len)
     atr_now = _safe_num(atr_series.iloc[-1], 0.0)
 
     piv_hi, piv_lo = [], []
@@ -1398,6 +1479,24 @@ def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=
     prev_hi = piv_hi[-2] if len(piv_hi) >= 2 else None
     last_lo = piv_lo[-1] if piv_lo else None
     prev_lo = piv_lo[-2] if len(piv_lo) >= 2 else None
+    # A pivot remains active only until its first completed sweep. If that
+    # sweep happened before the latest candle, invalidate the stale level.
+    if last_hi:
+        pidx, pval, confirmed_idx = last_hi
+        stale_sweep = any(
+            highs[j] > pval and float(d["Close"].iloc[j]) < pval
+            for j in range(confirmed_idx + 1, len(d) - 1)
+        )
+        if stale_sweep:
+            last_hi = None
+    if last_lo:
+        pidx, pval, confirmed_idx = last_lo
+        stale_sweep = any(
+            lows[j] < pval and float(d["Close"].iloc[j]) > pval
+            for j in range(confirmed_idx + 1, len(d) - 1)
+        )
+        if stale_sweep:
+            last_lo = None
     last = d.iloc[-1]
     opn, high, low, close = (_safe_num(last[k]) for k in ("Open", "High", "Low", "Close"))
     body = abs(close-opn)
@@ -1954,9 +2053,10 @@ _NEGATIVE = [
     r"net loss(?:es)?",
     r"profits? (?:falls?|fell|declines?|declined|drops?|dropped|down|slumps?)",
     r"revenue (?:falls?|fell|declines?|declined|drops?|dropped|down|slumps?)",
-    r"downgrad(?:e|ed|es)",
-    r"fraud", r"default(?:s|ed)?", r"(?:regulatory|investigation) probe",
-    r"ban(?:s|ned)?", r"penalt(?:y|ies)", r"resignation", r"weak results",
+    r"downgrad(?:e|ed|es|ing)",
+    r"fraud", r"(?:bond|loan|debt|payment|credit) default(?:s|ed)?",
+    r"(?:regulatory|investigation) probe", r"(?:trading|import|product) ban",
+    r"regulatory penalt(?:y|ies)", r"fined", r"resignation", r"weak results",
     r"misses? (?:market|street|analyst|estimates?|expectations?)",
     r"debt (?:default|restructuring|crisis)", r"guidance cut", r"margin contraction",
     r"promoter pledge", r"insolvency", r"accounting irregularit(?:y|ies)",
@@ -2829,7 +2929,7 @@ def _amd_stage_analysis(frame_5m, frame_15m=None):
     if not isinstance(frame_5m, pd.DataFrame) or len(frame_5m) < 15:
         return empty
     try:
-        f = frame_5m.sort_values("Time").drop_duplicates("Time", keep="last").tail(30).copy()
+        f = _same_session_frame(frame_5m.sort_values("Time").drop_duplicates("Time", keep="last"), lookback=30)
         for col in ("Open", "High", "Low", "Close", "Volume"):
             f[col] = pd.to_numeric(f[col], errors="coerce")
         f = f.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
@@ -2962,9 +3062,16 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
         if not all(np.isfinite(float(v)) for v in vals):
             out["1H→5M Reason"] = "Invalid OHLCV in latest completed 5M candles"
             return out
-        avg_vol = _safe_num(f5["Volume"].iloc[-21:-1].mean(), 0.0)
-        rvol = float(cur["Volume"] / avg_vol) if avg_vol > 0 else 0.0
+        rvol, slot_samples, avg_vol = _same_slot_rvol(f5, min_samples=3, max_sessions=20)
         out["1H→5M Confirm RVOL"] = round(rvol, 2)
+        rvol_ready = slot_samples >= 3 and avg_vol > 0
+        if not rvol_ready:
+            # Keep early sweep WATCH detection active; only the trade confirmation
+            # is blocked until enough same-slot history has accumulated.
+            out["1H→5M Reason"] = (
+                f"Same-time-of-day 5M RVOL baseline needs 3 prior sessions; found {slot_samples}. "
+                "Early sweep watch remains available; trade confirmation is blocked."
+            )
         out["1H→5M Confirm Open"] = round(float(cur["Open"]), 2)
         out["1H→5M Confirm High"] = round(float(cur["High"]), 2)
         out["1H→5M Confirm Low"] = round(float(cur["Low"]), 2)
@@ -2995,7 +3102,7 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
             out["1H→5M Early Signal Time (IST)"] = close_time(prev)
             out["1H→5M Early Sweep Side"] = "SELL-SIDE"
             out["1H→5M Liquidity Setup"] = "1H SELL-SIDE SWEPT — WAIT 5M CONFIRM"
-            if float(cur["Close"]) > float(prev["High"]) and float(cur["Close"]) > float(cur["Open"]) and rvol >= rvol_min:
+            if rvol_ready and float(cur["Close"]) > float(prev["High"]) and float(cur["Close"]) > float(cur["Open"]) and rvol >= rvol_min:
                 out["1H→5M Signal"] = "BUY"
                 out["1H→5M Confirmation"] = "CONFIRMED"
                 out["1H→5M Confirm Candle Time (IST)"] = _last_candle_close_time(f5, 5)
@@ -3011,7 +3118,7 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
             out["1H→5M Early Signal Time (IST)"] = close_time(prev)
             out["1H→5M Early Sweep Side"] = "BUY-SIDE"
             out["1H→5M Liquidity Setup"] = "1H BUY-SIDE SWEPT — WAIT 5M CONFIRM"
-            if float(cur["Close"]) < float(prev["Low"]) and float(cur["Close"]) < float(cur["Open"]) and rvol >= rvol_min:
+            if rvol_ready and float(cur["Close"]) < float(prev["Low"]) and float(cur["Close"]) < float(cur["Open"]) and rvol >= rvol_min:
                 out["1H→5M Signal"] = "SELL"
                 out["1H→5M Confirmation"] = "CONFIRMED"
                 out["1H→5M Confirm Candle Time (IST)"] = _last_candle_close_time(f5, 5)
@@ -3066,9 +3173,11 @@ def _slow_price_volume_analysis(frame_5m, frame_15m=None):
     if not isinstance(frame_5m, pd.DataFrame) or not required.issubset(frame_5m.columns):
         return empty
     try:
-        d = frame_5m.sort_values("Time").drop_duplicates("Time", keep="last").dropna(
-            subset=["Time", "Open", "High", "Low", "Close", "Volume"]
-        ).reset_index(drop=True)
+        d = _same_session_frame(
+            frame_5m.sort_values("Time").drop_duplicates("Time", keep="last").dropna(
+                subset=["Time", "Open", "High", "Low", "Close", "Volume"]
+            )
+        )
         if len(d) < 16:
             return empty
         base = d.iloc[-16:-8].copy()
@@ -3351,49 +3460,80 @@ def _extended_move_warning(impulse):
 
 
 
-def _fib_ema_reversal_check(frames, tolerance_pct=0.35, lookback=50):
+def _fib_ema_reversal_check(frames, tolerance_pct=None, lookback=50):
     """
-    Additive 5M Fibonacci + EMA reversal check.
-    Uses completed candles only. A touch alone is never a trade signal.
+    Same-session, direction-aware Fibonacci rejection + EMA check.
+    Proximity is measured in ATR units (0.25 ATR), not a fixed % of price.
+    Only completed 5M candles are considered.
     """
     empty = {
         "Fib Swing High": None, "Fib Swing Low": None,
         "Fib 23.6": None, "Fib 38.2": None, "Fib 50.0": None,
         "Fib 61.8": None, "Fib 78.6": None, "Fib Nearest Level": "N/A",
-        "Fib Distance %": None, "EMA 9 (5M)": None, "EMA 21 (5M)": None,
-        "EMA 50 (5M)": None, "EMA 9 (15M)": None, "EMA 21 (15M)": None,
-        "EMA 9 (1H)": None, "EMA 21 (1H)": None,
-        "EMA Trend Check": "NO DATA", "Fib EMA Reversal": "WAIT",
-        "Reversal Direction": "NONE", "Reversal Entry": None,
-        "Reversal Stop Loss": None, "Reversal Target": None,
-        "Fib EMA Reversal Reason": "Insufficient completed candle data",
+        "Fib Distance %": None, "Fib Distance ATR": None,
+        "Fib ATR": None, "Fib Tolerance Price": None,
+        "Fib Within ATR Tolerance": False, "Fib Swing Direction": "NONE",
+        "EMA 9 (5M)": None, "EMA 21 (5M)": None, "EMA 50 (5M)": None,
+        "EMA 9 (15M)": None, "EMA 21 (15M)": None, "EMA 9 (1H)": None,
+        "EMA 21 (1H)": None, "EMA Trend Check": "NO DATA",
+        "Fib EMA Reversal": "WAIT", "Reversal Direction": "NONE",
+        "Reversal Entry": None, "Reversal Stop Loss": None,
+        "Reversal Target": None,
+        "Fib EMA Reversal Reason": "Insufficient same-session completed candle data",
     }
     try:
-        f5 = frames.get("5M", pd.DataFrame())
-        if not isinstance(f5, pd.DataFrame) or f5.empty or len(f5) < 55:
+        f5_all = frames.get("5M", pd.DataFrame())
+        f5 = _same_session_frame(f5_all, lookback=max(lookback, 55))
+        if not isinstance(f5, pd.DataFrame) or len(f5) < 30:
             return empty
-        d = f5.copy().tail(max(lookback, 55)).reset_index(drop=True)
+        required = {"Time", "Open", "High", "Low", "Close"}
+        if not required.issubset(f5.columns):
+            return empty
+        d = f5.copy()
         for col in ("Open", "High", "Low", "Close"):
             d[col] = pd.to_numeric(d[col], errors="coerce")
-        d = d.dropna(subset=["Open", "High", "Low", "Close"])
+        d = d.dropna(subset=["Open", "High", "Low", "Close"]).reset_index(drop=True)
         if len(d) < 30:
             return empty
 
-        high = float(d["High"].tail(lookback).max())
-        low = float(d["Low"].tail(lookback).min())
+        high_idx = int(d["High"].to_numpy().argmax())
+        low_idx = int(d["Low"].to_numpy().argmin())
+        high = float(d["High"].iloc[high_idx])
+        low = float(d["Low"].iloc[low_idx])
         close = float(d["Close"].iloc[-1])
         opn = float(d["Open"].iloc[-1])
         last_low = float(d["Low"].iloc[-1])
         last_high = float(d["High"].iloc[-1])
         span = high - low
-        if not all(np.isfinite(x) for x in (high, low, close, opn)) or span <= 0 or close <= 0:
+        if not np.isfinite(high + low + close + opn) or span <= 0 or close <= 0:
             return empty
 
-        # Retracement prices from the latest completed swing range.
-        fibs = {ratio: high - span * ratio for ratio in (0.236, 0.382, 0.500, 0.618, 0.786)}
-        nearest_ratio, nearest_price = min(fibs.items(), key=lambda item: abs(close-item[1]))
-        distance_pct = abs(close-nearest_price) / close * 100.0
-        near_fib = distance_pct <= float(tolerance_pct)
+        # Swing chronology defines which retracement is valid:
+        # low -> high = bullish impulse/support; high -> low = bearish impulse/resistance.
+        swing_direction = "BULLISH" if low_idx < high_idx else "BEARISH"
+        ratios = (0.236, 0.382, 0.500, 0.618, 0.786)
+        if swing_direction == "BULLISH":
+            fibs = {ratio: high - span * ratio for ratio in ratios}
+        else:
+            fibs = {ratio: low + span * ratio for ratio in ratios}
+
+        # Wilder ATR with SMA seed, matching TradingView RMA seeding.
+        prev_close = d["Close"].shift(1)
+        tr = pd.concat([
+            d["High"] - d["Low"],
+            (d["High"] - prev_close).abs(),
+            (d["Low"] - prev_close).abs()
+        ], axis=1).max(axis=1)
+        atr_series = _wilder_rma(tr, 14)
+        atr = _safe_num(atr_series.iloc[-1], np.nan)
+        if not np.isfinite(atr) or atr <= 0:
+            return empty
+        tolerance_price = 0.25 * atr
+        nearest_ratio, nearest_price = min(fibs.items(), key=lambda item: abs(close - item[1]))
+        distance_price = abs(close - nearest_price)
+        distance_pct = distance_price / close * 100.0
+        distance_atr = distance_price / atr
+        near_fib = distance_price <= tolerance_price
 
         ema = {}
         for tf in ("5M", "15M", "1H"):
@@ -3407,9 +3547,7 @@ def _fib_ema_reversal_check(frames, tolerance_pct=0.35, lookback=50):
         if "5M" not in ema:
             return empty
 
-        e5 = ema["5M"]
-        e15 = ema.get("15M", {})
-        e1h = ema.get("1H", {})
+        e5, e15, e1h = ema["5M"], ema.get("15M", {}), ema.get("1H", {})
         up5 = e5[9] > e5[21] and close > e5[9]
         down5 = e5[9] < e5[21] and close < e5[9]
         up15 = bool(e15 and e15[9] > e15[21])
@@ -3417,48 +3555,62 @@ def _fib_ema_reversal_check(frames, tolerance_pct=0.35, lookback=50):
         up1h = bool(e1h and e1h[9] > e1h[21])
         down1h = bool(e1h and e1h[9] < e1h[21])
 
-        # Rejection wick + candle body + EMA structure: avoids treating a simple
-        # Fibonacci touch as a reversal.
-        candle_range = max(last_high-last_low, 1e-9)
+        candle_range = max(last_high - last_low, 1e-9)
         lower_wick = min(opn, close) - last_low
         upper_wick = last_high - max(opn, close)
-        bullish_rejection = close > opn and lower_wick / candle_range >= 0.25 and close >= last_low + 0.60*candle_range
-        bearish_rejection = close < opn and upper_wick / candle_range >= 0.25 and close <= last_low + 0.40*candle_range
-
-        # 15M and 1H must not actively oppose the 5M reversal.
-        buy_context = up5 and (not down15) and (not down1h)
-        sell_context = down5 and (not up15) and (not up1h)
-        buy_ok = near_fib and bullish_rejection and buy_context
-        sell_ok = near_fib and bearish_rejection and sell_context
-
-        direction = "NONE"
-        signal = "WAIT"
-        reason = (
-            f"Nearest Fib {nearest_ratio*100:.1f}% at {nearest_price:.2f}; "
-            f"distance {distance_pct:.2f}%; 5M EMA9/21/50 checked; "
-            f"15M alignment={'UP' if up15 else 'DOWN' if down15 else 'MIXED/NO DATA'}, "
-            f"1H alignment={'UP' if up1h else 'DOWN' if down1h else 'MIXED/NO DATA'}."
+        bullish_rejection = (
+            swing_direction == "BULLISH" and near_fib
+            and last_low <= nearest_price + tolerance_price
+            and close > opn and close > nearest_price
+            and lower_wick / candle_range >= 0.25
+            and close >= last_low + 0.60 * candle_range
         )
+        bearish_rejection = (
+            swing_direction == "BEARISH" and near_fib
+            and last_high >= nearest_price - tolerance_price
+            and close < opn and close < nearest_price
+            and upper_wick / candle_range >= 0.25
+            and close <= last_low + 0.40 * candle_range
+        )
+
+        buy_context = up5 and not down15 and not down1h
+        sell_context = down5 and not up15 and not up1h
+        buy_ok = bullish_rejection and buy_context
+        sell_ok = bearish_rejection and sell_context
+
+        direction, signal = "NONE", "WAIT"
         entry = stop = target = None
+        reason = (
+            f"{swing_direction.lower()} same-session swing {low:.2f}→{high:.2f}; "
+            f"nearest Fib {nearest_ratio*100:.1f}% at {nearest_price:.2f}; "
+            f"distance {distance_atr:.2f} ATR (limit 0.25 ATR); "
+            f"5M EMA structure checked; 15M={'UP' if up15 else 'DOWN' if down15 else 'MIXED'}, "
+            f"1H={'UP' if up1h else 'DOWN' if down1h else 'MIXED'}."
+        )
         if buy_ok and not sell_ok:
             direction, signal = "BUY", "BUY REVERSAL"
             entry = close
-            stop = min(last_low, nearest_price) - max(span * 0.01, close * 0.001)
+            stop = min(last_low, nearest_price - tolerance_price * 0.25)
             risk = entry - stop
             target = entry + 1.5 * risk if risk > 0 else None
-            reason = "BUY: Fibonacci support rejection + bullish 5M EMA structure; " + reason
+            reason = "BUY: bullish impulse pullback held Fibonacci support + bullish rejection + EMA context. " + reason
         elif sell_ok and not buy_ok:
             direction, signal = "SELL", "SELL REVERSAL"
             entry = close
-            stop = max(last_high, nearest_price) + max(span * 0.01, close * 0.001)
+            stop = max(last_high, nearest_price + tolerance_price * 0.25)
             risk = stop - entry
             target = entry - 1.5 * risk if risk > 0 else None
-            reason = "SELL: Fibonacci resistance rejection + bearish 5M EMA structure; " + reason
+            reason = "SELL: bearish impulse pullback rejected Fibonacci resistance + bearish rejection + EMA context. " + reason
         else:
             missing = []
-            if not near_fib: missing.append("price not near Fib support/resistance")
-            if not (bullish_rejection or bearish_rejection): missing.append("no rejection candle")
-            if not (buy_context or sell_context): missing.append("EMA/timeframe alignment not confirmed")
+            if swing_direction not in ("BULLISH", "BEARISH"):
+                missing.append("directional swing unavailable")
+            if not near_fib:
+                missing.append("price outside ATR-scaled Fib tolerance")
+            if not (bullish_rejection or bearish_rejection):
+                missing.append("direction-aware rejection candle absent")
+            if not (buy_context or sell_context):
+                missing.append("EMA context not aligned")
             reason = "WAIT: " + (", ".join(missing) if missing else "conflicting reversal conditions") + ". " + reason
 
         return {
@@ -3468,15 +3620,17 @@ def _fib_ema_reversal_check(frames, tolerance_pct=0.35, lookback=50):
             "Fib 78.6": round(fibs[0.786], 2),
             "Fib Nearest Level": f"{nearest_ratio*100:.1f}%",
             "Fib Distance %": round(distance_pct, 3),
+            "Fib Distance ATR": round(distance_atr, 3),
+            "Fib ATR": round(atr, 3), "Fib Tolerance Price": round(tolerance_price, 3),
+            "Fib Within ATR Tolerance": bool(near_fib),
+            "Fib Swing Direction": swing_direction,
             "EMA 9 (5M)": round(e5[9], 2), "EMA 21 (5M)": round(e5[21], 2),
             "EMA 50 (5M)": round(e5[50], 2),
             "EMA 9 (15M)": round(e15[9], 2) if e15 else None,
             "EMA 21 (15M)": round(e15[21], 2) if e15 else None,
             "EMA 9 (1H)": round(e1h[9], 2) if e1h else None,
             "EMA 21 (1H)": round(e1h[21], 2) if e1h else None,
-            "EMA Trend Check": (
-                "BULLISH" if buy_context else "BEARISH" if sell_context else "MIXED / WAIT"
-            ),
+            "EMA Trend Check": "BULLISH" if buy_context else "BEARISH" if sell_context else "MIXED / WAIT",
             "Fib EMA Reversal": signal, "Reversal Direction": direction,
             "Reversal Entry": round(entry, 2) if entry is not None else None,
             "Reversal Stop Loss": round(stop, 2) if stop is not None else None,
@@ -3485,7 +3639,6 @@ def _fib_ema_reversal_check(frames, tolerance_pct=0.35, lookback=50):
         }
     except Exception as exc:
         return {**empty, "Fib EMA Reversal Reason": f"Calculation error: {str(exc)[:180]}"}
-
 
 
 def _is_second_stage_candidate(row):
@@ -3538,7 +3691,7 @@ def _volume_profile_confirmation(frames, bins=24, value_area_pct=0.70):
         required = {"High", "Low", "Close", "Volume"}
         if not isinstance(frame, pd.DataFrame) or frame.empty or not required.issubset(frame.columns):
             return empty
-        d = frame.tail(50).copy()
+        d = _same_session_frame(frame, lookback=50)
         for col in required:
             d[col] = pd.to_numeric(d[col], errors="coerce")
         d = d.dropna(subset=list(required))
@@ -3578,15 +3731,21 @@ def _volume_profile_confirmation(frames, bins=24, value_area_pct=0.70):
         vah = float(edges[right + 1])
         distance = (last / poc - 1.0) * 100.0 if poc > 0 else np.nan
         deadband = max(0.05, (hi - lo) / max(last, 1e-9) * 100.0 / len(hist) * 0.5)
-        if last > poc * (1.0 + deadband / 100.0):
+        # Treat the value area as support/resistance context rather than forcing
+        # every BUY close above POC. A lower-half value-area pullback can support
+        # a Fib BUY; an upper-half rejection can support a Fib SELL.
+        if last > vah:
             check = "BULLISH"
-            reason = "5M close is above approximate volume POC."
-        elif last < poc * (1.0 - deadband / 100.0):
+            reason = "5M close is above value-area high (bullish acceptance)."
+        elif last < val:
             check = "BEARISH"
-            reason = "5M close is below approximate volume POC."
+            reason = "5M close is below value-area low (bearish acceptance)."
+        elif last <= poc:
+            check = "BULLISH SUPPORT"
+            reason = "5M close is in the lower half of value area; pullback support is compatible with Fib BUY."
         else:
-            check = "NEUTRAL"
-            reason = "5M close is near approximate volume POC; no directional VP confirmation."
+            check = "BEARISH RESISTANCE"
+            reason = "5M close is in the upper half of value area; resistance is compatible with Fib SELL."
         return {
             "VP POC": round(poc, 2), "VP VAH": round(vah, 2), "VP VAL": round(val, 2),
             "VP Last Price": round(last, 2),
@@ -3605,6 +3764,69 @@ def _second_stage_empty_fields():
         "Volume Profile Check": "NOT RUN", "VP Method": "APPROXIMATE 5M OHLCV BINS",
         "VP Reason": "Not a Stage-1 Big-Move / liquidity candidate",
     }
+
+
+def _apply_second_stage_final(row):
+    """Single authoritative Stage-2 gate, called inside _make_result_row before event capture."""
+    candidate = str(row.get("Second Stage Candidate", "NO") or "NO").strip().upper() == "YES"
+    quality = str(row.get("Data Quality", "FAIL") or "FAIL").strip().upper() == "PASS"
+    fib_signal = str(row.get("Fib EMA Reversal", "WAIT") or "WAIT").strip().upper()
+    direction = "BUY" if fib_signal == "BUY REVERSAL" else "SELL" if fib_signal == "SELL REVERSAL" else "WAIT"
+    ema = str(row.get("EMA Trend Check", "") or "").strip().upper()
+    vp = str(row.get("Volume Profile Check", "NOT RUN") or "NOT RUN").strip().upper()
+    fib_ok = bool(row.get("Fib Within ATR Tolerance", False))
+    ema_ok = (direction == "BUY" and ema == "BULLISH") or (direction == "SELL" and ema == "BEARISH")
+    vp_ok = (direction == "BUY" and vp in ("BULLISH", "BULLISH SUPPORT")) or (direction == "SELL" and vp in ("BEARISH", "BEARISH RESISTANCE"))
+    if not quality:
+        signal, status, reason = "NO DATA", "DATA QUALITY FAIL", "Stage 2 blocked by Data Quality gate."
+    elif not candidate:
+        signal, status, reason = "WAIT", "FILTERED OUT — NOT STAGE-1 CANDIDATE", "Stage 2 not run: Stage-1 candidate filter did not pass."
+    elif direction in ("BUY", "SELL") and fib_ok and ema_ok and vp_ok:
+        entry = _safe_num(row.get("Reversal Entry"), np.nan)
+        stop = _safe_num(row.get("Reversal Stop Loss"), np.nan)
+        target = _safe_num(row.get("Reversal Target"), np.nan)
+        valid_risk = (
+            np.isfinite(entry) and np.isfinite(stop) and np.isfinite(target)
+            and entry > 0 and stop > 0 and target > 0
+            and ((direction == "BUY" and stop < entry < target)
+                 or (direction == "SELL" and target < entry < stop))
+        )
+        if valid_risk:
+            signal, status = direction, "ALL CHECKS PASSED"
+            reason = f"{direction}: ATR-scaled Fib rejection + EMA alignment + Volume Profile {vp} agree."
+        else:
+            signal, status, reason = "WAIT", "INVALID RISK LEVELS", "Stage-2 entry/stop/target failed directional risk validation."
+    else:
+        signal, status = "WAIT", "CONFIRMATION INCOMPLETE"
+        failed = []
+        if direction not in ("BUY", "SELL"): failed.append("Fib rejection not confirmed")
+        if not fib_ok: failed.append("price outside ATR-scaled Fib tolerance")
+        if not ema_ok: failed.append("EMA trend not aligned")
+        if not vp_ok: failed.append(f"Volume Profile not aligned ({vp})")
+        reason = "; ".join(failed) or "All Stage-2 checks did not align."
+
+    row["Second Stage Signal"] = signal
+    row["Second Stage Status"] = status
+    row["Second Stage Direction"] = direction
+    row["Second Stage Reason"] = reason
+    row["Stage"] = "STAGE 2" if signal in ("BUY", "SELL") else "WATCH / WAIT"
+    if signal in ("BUY", "SELL"):
+        row["Final Signal"] = signal
+        row["Stage 2 Signal Time (IST)"] = row.get("5M Candle Close (IST)")
+        row["Signal Time (IST)"] = row.get("5M Candle Close (IST)") or row.get("Signal Time (IST)")
+        row["Action Signal"] = f"{signal} — STAGE 2 FIB + EMA + VP CONFIRMED"
+        row["Entry Price"] = row.get("Reversal Entry")
+        row["Stop Loss"] = row.get("Reversal Stop Loss")
+        row["Target Price"] = row.get("Reversal Target")
+    elif not quality:
+        row["Final Signal"] = "NO DATA"
+        row["Action Signal"] = "NO DATA — " + str(row.get("Data Quality Reason", "DATA QUALITY FAIL"))
+        row["Entry Price"] = row["Stop Loss"] = row["Target Price"] = None
+    else:
+        row["Final Signal"] = "WAIT"
+        row["Action Signal"] = "WAIT — STAGE 2 CONFIRMATION NOT COMPLETE"
+        row["Entry Price"] = row["Stop Loss"] = row["Target Price"] = None
+    return row
 
 
 def _make_result_row(symbol, yahoo_symbol, payload):
@@ -3915,7 +4137,14 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         row["Stop Loss"] = None
         row["Target Price"] = None
 
-    # Stage 2 runs only for stocks already shortlisted by Stage 1 Big-Move / liquidity logic.
+    # Freeze Stage-1 outputs before Stage 2 promotion. These fields are audit-only.
+    row["Stage 1 Final Signal"] = str(row.get("Final Signal", "WAIT") or "WAIT").strip().upper()
+    row["Stage 1 Action Signal"] = str(row.get("Action Signal", "WAIT") or "WAIT").strip()
+    row["Stage 1 Entry Price"] = row.get("Entry Price")
+    row["Stage 1 Stop Loss"] = row.get("Stop Loss")
+    row["Stage 1 Target Price"] = row.get("Target Price")
+
+    # Stage 2 is evaluated here, before the worker captures any dashboard event.
     if _is_second_stage_candidate(row):
         row["Second Stage Candidate"] = "YES"
         row.update(_fib_ema_reversal_check(frames))
@@ -3932,7 +4161,10 @@ def _make_result_row(symbol, yahoo_symbol, payload):
             "Fib EMA Reversal": "WAIT", "Reversal Direction": "NONE",
             "Reversal Entry": None, "Reversal Stop Loss": None, "Reversal Target": None,
             "Fib EMA Reversal Reason": "Stage 2 skipped: not selected by Stage 1 candidate filter.",
+            "Fib Within ATR Tolerance": False, "Fib Distance ATR": None,
+            "Fib ATR": None, "Fib Tolerance Price": None, "Fib Swing Direction": "NONE",
         })
+    row = _apply_second_stage_final(row)
     return row
 
 
@@ -4072,8 +4304,10 @@ def _scan_batch(batch, period, include_early=True):
 
     try:
         _save_candle_memory(batch, fresh_per_tf)
-    except Exception:
-        pass
+    except Exception as memory_exc:
+        _LOGGER.exception("Candle memory save failed for batch %s: %s", tickers, memory_exc)
+        for _ticker in tickers:
+            problems[_ticker].append(f"SQLite candle memory save failed: {str(memory_exc)[:120]}")
 
     rows = []
     for original, ticker in batch:
@@ -4112,18 +4346,28 @@ def _best_stock_analyst(row):
     It rewards multi-timeframe alignment, agent consensus, volume/structure,
     and OHLCV volume/structure confirmation.
     """
-    signal = str(row.get("Final Signal", "NO DATA")).upper()
-    if signal in ("BUY", "PRE-BIG BUY"):
+    signal = str(row.get("Stage 1 Final Signal", row.get("Final Signal", "NO DATA"))).upper()
+    action = str(row.get("Stage 1 Action Signal", row.get("Action Signal", ""))).upper()
+    if signal in ("BUY", "PRE-BIG BUY") or action.startswith(("PRE-BIG BUY", "BUY CONFIRMED")):
         side, expected = "BUY", "BUY"
-    elif signal in ("SELL", "PRE-BIG SELL"):
+    elif signal in ("SELL", "PRE-BIG SELL") or action.startswith(("PRE-BIG SELL", "SELL CONFIRMED")):
         side, expected = "SELL", "SELL"
     else:
-        return {
-            "18th Agent": "REJECT / WAIT", "Best Stock Score": 0,
-            "Best Stock Side": "WAIT", "Best Stock Grade": "NOT QUALIFIED",
-            "Best Stock Reason": "No actionable BUY/SELL consensus",
-            "Best Stock Filter": "REJECT",
-        }
+        direct_buy = sum(str(row.get(tf, "WAIT")).upper() == "BUY" for tf in ("5M", "15M", "1H"))
+        direct_sell = sum(str(row.get(tf, "WAIT")).upper() == "SELL" for tf in ("5M", "15M", "1H"))
+        pre_buy = sum(str(row.get(f"{tf} Pre-Big_Movement", "WAIT")).upper() == "PRE-BIG BUY" for tf in ("5M", "15M", "1H"))
+        pre_sell = sum(str(row.get(f"{tf} Pre-Big_Movement", "WAIT")).upper() == "PRE-BIG SELL" for tf in ("5M", "15M", "1H"))
+        if direct_buy + pre_buy >= 2 and direct_buy + pre_buy > direct_sell + pre_sell:
+            side, expected = "BUY", "BUY"
+        elif direct_sell + pre_sell >= 2 and direct_sell + pre_sell > direct_buy + pre_buy:
+            side, expected = "SELL", "SELL"
+        else:
+            return {
+                "18th Agent": "REJECT / WAIT", "Best Stock Score": 0,
+                "Best Stock Side": "WAIT", "Best Stock Grade": "NOT QUALIFIED",
+                "Best Stock Reason": "No directional Stage-1 timeframe alignment",
+                "Best Stock Filter": "REJECT",
+            }
 
     # Reversal qualification: a confirmed 1H liquidity sweep followed by a
     # completed 5M confirmation can qualify before 15M trend fully turns.
@@ -4229,34 +4473,42 @@ def _best_stock_analyst(row):
 
 
 
+def _cached_row_apply(frame, fn, cache_key, signature):
+    """Cache deterministic row enrichment so widget reruns do not re-apply every row."""
+    try:
+        cached = st.session_state.get(cache_key)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == signature:
+            return cached[1].reindex(frame.index)
+        calculated = frame.apply(fn, axis=1, result_type="expand")
+        st.session_state[cache_key] = (signature, calculated.copy())
+        return calculated
+    except Exception:
+        _LOGGER.exception("Cached row enrichment failed: %s", cache_key)
+        return frame.apply(fn, axis=1, result_type="expand")
+
+
 def _final_chart_review(row):
-    """Second-stage OHLCV chart audit for shortlisted rows; never upgrades a WATCH to a trade."""
+    """Audit the exact Stage-2 final trade; does not impose a second conflicting gate."""
     quality = str(row.get("Data Quality", "FAIL") or "FAIL").strip().upper()
     signal = str(row.get("Final Signal", "WAIT") or "WAIT").strip().upper()
-    d5 = str(row.get("5M", "WAIT") or "WAIT").strip().upper()
-    d15 = str(row.get("15M", "WAIT") or "WAIT").strip().upper()
-    d1h = str(row.get("1H", "WAIT") or "WAIT").strip().upper()
-    liq_confirm = str(row.get("1H→5M Confirmation", "NOT CONFIRMED") or "NOT CONFIRMED").strip().upper()
-    best_filter = str(row.get("Best Stock Filter", "REJECT") or "REJECT").strip().upper()
-    best_score = _safe_num(row.get("Best Stock Score"), 0.0)
-    strength = _safe_num(row.get("Confirmation Strength %"), 0.0)
-    rvol = _safe_num(row.get("1H→5M Confirm RVOL"), 0.0)
+    status2 = str(row.get("Second Stage Status", "") or "").strip().upper()
+    candidate = str(row.get("Second Stage Candidate", "NO") or "").strip().upper() == "YES"
+    fib_ok = bool(row.get("Fib Within ATR Tolerance", False))
+    ema = str(row.get("EMA Trend Check", "") or "").strip().upper()
+    vp = str(row.get("Volume Profile Check", "") or "").strip().upper()
     entry = _safe_num(row.get("Entry Price"), np.nan)
     stop = _safe_num(row.get("Stop Loss"), np.nan)
     target = _safe_num(row.get("Target Price"), np.nan)
     stamp = row.get("Signal Time (IST)")
     if quality != "PASS":
-        decision, status = "NO DATA", "REJECTED"
-        reasons = [str(row.get("Data Quality Reason", "Data Quality gate failed"))]
+        decision, status, reasons = "NO DATA", "REJECTED", ["Data Quality gate failed"]
     elif signal not in ("BUY", "SELL"):
         decision, status = "WAIT", "WATCH ONLY"
-        reasons = ["V18 strict Final Signal is not BUY/SELL"]
-        if str(row.get("Action Signal", "")).upper().startswith(("PRE-BIG", "BREAKOUT", "BREAKDOWN", "SWEEP")):
-            reasons.append("Early / event signal is not treated as a confirmed entry")
+        reasons = [status2 or "Stage-2 confirmation not complete"]
     else:
         expected = signal
-        aligned = (d5 == expected and d15 == expected and d1h == expected)
-        opposite = any(x in ("BUY", "SELL") and x != expected for x in (d5, d15, d1h))
+        ema_ok = (expected == "BUY" and ema == "BULLISH") or (expected == "SELL" and ema == "BEARISH")
+        vp_ok = (expected == "BUY" and vp == "BULLISH") or (expected == "SELL" and vp == "BEARISH")
         valid_risk = (
             np.isfinite(entry) and np.isfinite(stop) and np.isfinite(target)
             and entry > 0 and stop > 0 and target > 0
@@ -4264,39 +4516,33 @@ def _final_chart_review(row):
                  or (expected == "SELL" and target < entry < stop))
         )
         checks = [
-            (liq_confirm == "CONFIRMED", "1H liquidity sweep + completed 5M confirmation"),
-            (aligned, f"5M/15M/1H alignment ({d5}/{d15}/{d1h})"),
-            (not opposite, "No opposite timeframe trend"),
-            (best_filter == "PASS" and best_score >= 75, f"18th analyst qualification ({best_score:.0f}/100)"),
-            (valid_risk, "Valid entry / stop / 1.5R target"),
+            (candidate, "Stage-1 candidate filter"),
+            (status2 == "ALL CHECKS PASSED", "Stage-2 status"),
+            (fib_ok, "ATR-scaled Fibonacci proximity"),
+            (ema_ok, "EMA alignment"),
+            (vp_ok, "Volume Profile direction"),
+            (valid_risk, "Entry / stop / target risk validation"),
         ]
         failed = [label for ok, label in checks if not ok]
-        if not failed:
-            decision, status = f"CONFIRMED {expected}", "PASSED ALL CHART CHECKS"
-            reasons = [
-                "V18 strict signal + 1H→5M confirmation",
-                f"Three timeframe alignment; analyst score {best_score:.0f}/100",
-                f"Confirmation strength {strength:.0f}; confirmation RVOL {rvol:.2f}x",
-            ]
+        if failed:
+            decision, status, reasons = "WAIT", "CHART REVIEW NOT PASSED", ["Failed: " + "; ".join(failed)]
         else:
-            decision, status = "WAIT", "CHART REVIEW NOT PASSED"
-            reasons = ["Failed: " + "; ".join(failed)]
-    # This is a screening score, not a probability or measured win rate.
-    score = int(round(max(0, min(100, 0.45 * best_score + 0.35 * strength
-                               + 10 * min(max(rvol, 0), 3) / 3
-                               + (10 if liq_confirm == "CONFIRMED" else 0)))))
+            decision, status = f"CONFIRMED {expected}", "STAGE-2 CHECKS PASSED"
+            reasons = ["Chart review matches the unified Stage-2 final gate",
+                       f"Fib distance {row.get('Fib Distance ATR', 'N/A')} ATR",
+                       f"EMA {ema}; Volume Profile {vp}"]
+    strength = _safe_num(row.get("Confirmation Strength %"), 0.0)
+    best_score = _safe_num(row.get("Best Stock Score"), 0.0)
+    score = int(round(max(0, min(100, 0.60 * strength + 0.40 * best_score))))
     if decision not in ("CONFIRMED BUY", "CONFIRMED SELL"):
         entry_out = stop_out = target_out = None
     else:
         entry_out, stop_out, target_out = entry, stop, target
     return {
-        "Chart Review Status": status,
-        "Chart Review Score": score,
+        "Chart Review Status": status, "Chart Review Score": score,
         "Chart Review Reason": " • ".join(reasons),
-        "Final Chart Decision": decision,
-        "Final Chart Entry": entry_out,
-        "Final Chart Stop Loss": stop_out,
-        "Final Chart Target": target_out,
+        "Final Chart Decision": decision, "Final Chart Entry": entry_out,
+        "Final Chart Stop Loss": stop_out, "Final Chart Target": target_out,
         "Final Chart Signal Time (IST)": stamp,
     }
 
@@ -4552,8 +4798,8 @@ def _scan_job_worker(job_id):
                         reference_time=_as_ist_timestamp(saved_at),
                     )
             except Exception:
-                # Dashboard ledgers must never stop the core scan worker.
-                pass
+                # Dashboard ledgers must never stop the core scan worker, but failures are visible in logs.
+                _LOGGER.exception("Dashboard event capture failed for scan job %s", job_id)
             if unresolved_indices:
                 paused_at = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S %Z")
                 with _memory_connect() as conn:
@@ -5056,17 +5302,21 @@ def _build_excel(result, stamp):
 
 
 def _prescan_supabase_config():
-    """Read Supabase credentials from Streamlit secrets or environment."""
+    """Use a public anon/publishable key; all access must be protected by Supabase RLS."""
     url = str(os.getenv("SUPABASE_URL", "") or "").strip().rstrip("/")
-    key = str(os.getenv("SUPABASE_SERVICE_ROLE_KEY", "") or "").strip()
+    key = str(os.getenv("SUPABASE_ANON_KEY", "") or os.getenv("SUPABASE_PUBLISHABLE_KEY", "") or "").strip()
     if not url or not key:
         try:
             url = url or str(st.secrets.get("SUPABASE_URL", "")).strip().rstrip("/")
-            key = key or str(st.secrets.get("SUPABASE_SERVICE_ROLE_KEY", "")).strip()
+            key = key or str(st.secrets.get("SUPABASE_ANON_KEY", "") or st.secrets.get("SUPABASE_PUBLISHABLE_KEY", "")).strip()
         except Exception:
             pass
     if not url or not key:
-        raise RuntimeError("Supabase credentials missing. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Streamlit Secrets.")
+        raise RuntimeError(
+            "Supabase credentials missing. Configure SUPABASE_URL and SUPABASE_ANON_KEY "
+            "(or SUPABASE_PUBLISHABLE_KEY). Create least-privilege RLS/storage policies; "
+            "do not place a service-role key in Streamlit."
+        )
     headers = {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     return url, key, headers
 
@@ -5449,54 +5699,19 @@ def _extra_formulas(frame_5m, row=None):
 # and pure breakouts could never be saved.
 # ---------------------------------------------------------------------
 def _capture_signal_events(result, reference_time=None):
+    """Capture only unified Stage-2 Final BUY/SELL trades; early sweeps stay WATCH-only."""
     if not isinstance(result, pd.DataFrame) or result.empty:
         return 0
     now_text = datetime.now(IST).isoformat(timespec="seconds")
-    actionable = {"BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL"}
-    rows = []
-    early_watch_rows = []
+    rows, early_watch_rows = [], []
     for _, row in result.iterrows():
-        if str(row.get("Data Quality", "PASS")).strip().upper() != "PASS":
+        if str(row.get("Data Quality", "FAIL")).strip().upper() != "PASS":
             continue
         symbol = str(row.get("Symbol", "")).strip()
         if not symbol:
             continue
-        final_signal = str(row.get("Final Signal", "WAIT") or "WAIT").strip().upper()
-        breakout = str(row.get("Breakout Signal", "WAIT") or "WAIT").strip().upper()
-        multi = str(row.get("Multi-TF Breakout", "WAIT") or "WAIT").strip().upper()
-        advanced = str(row.get("Advanced Big Move", "") or "").strip().upper()
-        signal_type, direction = None, None
-        if final_signal in actionable:
-            direction = "UP" if "BUY" in final_signal else "DOWN"
-            # Ignore an opposite breakout only when the multi-timeframe layer
-            # explicitly confirms it. A provisional range break must not cancel
-            # an otherwise valid 5M + 15M directional signal.
-            opposite_confirmed = (
-                (direction == "UP" and multi == "BREAKDOWN CONFIRMED") or
-                (direction == "DOWN" and multi == "BREAKOUT CONFIRMED") or
-                (direction == "UP" and advanced == "SELL CONFIRMED") or
-                (direction == "DOWN" and advanced == "BUY CONFIRMED")
-            )
-            if opposite_confirmed:
-                continue
-            same_side_confirmed = (
-                (direction == "UP" and breakout == "BREAKOUT" and multi == "BREAKOUT CONFIRMED") or
-                (direction == "DOWN" and breakout == "BREAKDOWN" and multi == "BREAKDOWN CONFIRMED")
-            )
-            if same_side_confirmed:
-                signal_type = f"{final_signal} / CONFIRMED {breakout}"
-            elif advanced in ("BUY CONFIRMED", "SELL CONFIRMED"):
-                signal_type = advanced
-            else:
-                signal_type = final_signal
-        elif advanced in ("BUY CONFIRMED", "SELL CONFIRMED"):
-            signal_type = advanced
-            direction = "UP" if advanced == "BUY CONFIRMED" else "DOWN"
-        elif breakout in ("BREAKOUT", "BREAKDOWN") and multi in ("BREAKOUT CONFIRMED", "BREAKDOWN CONFIRMED"):
-            signal_type = f"CONFIRMED {breakout}"
-            direction = "UP" if breakout == "BREAKOUT" else "DOWN"
-        # Record the early liquidity sweep independently of any later
-        # confirmed/agent signal. It is WATCH-only and never an accuracy trade.
+
+        # Independent early liquidity watch; never counted as a trade.
         early_label = str(row.get("1H→5M Early Signal", "WAIT") or "WAIT").strip().upper()
         early_stamp = _as_ist_timestamp(row.get("1H→5M Early Signal Time (IST)"))
         if early_label.startswith(("EARLY BUY", "EARLY SELL")) and early_stamp is not None and _is_fresh_signal_time(early_stamp, now=reference_time):
@@ -5508,30 +5723,33 @@ def _capture_signal_events(result, reference_time=None):
                 early_key = f"{symbol}|{early_type}|{early_text}"
                 early_watch_rows.append((early_key, symbol, str(row.get("Yahoo Symbol", "") or "").strip(),
                     early_type, early_direction, float(early_price), early_text, now_text, now_text))
-        # A false breakout suppresses a trade event, not the independent early-sweep WATCH above.
-        if advanced == "FALSE BREAKOUT RISK":
+
+        final_signal = str(row.get("Final Signal", "WAIT") or "WAIT").strip().upper()
+        if final_signal not in ("BUY", "SELL"):
             continue
-        if not signal_type:
+        if str(row.get("Second Stage Status", "")).strip().upper() != "ALL CHECKS PASSED":
             continue
-        # Confirmed 1H→5M entries are timestamped at the 5M confirmation
-        # candle close, not the older 15M reporting candle close.
-        event_time_value = row.get("1H→5M Confirm Candle Time (IST)") if (
-            final_signal in ("BUY", "SELL") and
-            str(row.get("1H→5M Confirmation", "")).strip().upper() == "CONFIRMED"
-        ) else row.get("Signal Time (IST)")
-        candle_time = _as_ist_timestamp(event_time_value)
+        direction = "UP" if final_signal == "BUY" else "DOWN"
+        candle_time = _as_ist_timestamp(row.get("Signal Time (IST)"))
         if candle_time is None or not _is_fresh_signal_time(candle_time, now=reference_time):
             continue
         price = _safe_num(row.get("Entry Price"), 0.0)
         if price <= 0:
-            price = _safe_num(row.get("Last Price"), 0.0)
-        if price <= 0:
             continue
-        stop, target = _risk_levels_for_event(row, direction, price)
+        stop = _safe_num(row.get("Stop Loss"), np.nan)
+        target = _safe_num(row.get("Target Price"), np.nan)
+        if not (np.isfinite(stop) and np.isfinite(target)):
+            continue
+        if not ((direction == "UP" and stop < price < target) or
+                (direction == "DOWN" and target < price < stop)):
+            continue
         yahoo_symbol = str(row.get("Yahoo Symbol", "") or "").strip()
         ctext = candle_time.isoformat(timespec="seconds")
-        rows.append((f"{symbol}|{signal_type}|{ctext}", symbol, yahoo_symbol, signal_type, direction,
-                     float(price), ctext, now_text, now_text, stop, target))
+        signal_type = f"STAGE 2 FINAL {final_signal}"
+        event_key = f"{symbol}|STAGE2|{final_signal}|{ctext}"
+        rows.append((event_key, symbol, yahoo_symbol, signal_type, direction,
+                     float(price), ctext, now_text, now_text, float(stop), float(target), "STAGE 2"))
+
     if not rows and not early_watch_rows:
         return 0
     with _memory_connect() as conn:
@@ -5540,15 +5758,14 @@ def _capture_signal_events(result, reference_time=None):
         if rows:
             conn.executemany("""INSERT OR IGNORE INTO signal_events
             (event_key,symbol,yahoo_symbol,signal_type,direction,signal_price,
-             signal_time_ist,created_at_ist,current_price_time_ist,stop_price,target_price,
+             signal_time_ist,created_at_ist,current_price_time_ist,stop_price,target_price,stage,
              risk_reward,data_status,status,outcome)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,1.5,'WAITING','ACTIVE','PENDING')""", rows)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1.5,'WAITING','ACTIVE','PENDING')""", rows)
         if early_watch_rows:
-            # WATCH rows are excluded from ACTIVE price tracking and accuracy stats.
             conn.executemany("""INSERT OR IGNORE INTO signal_events
                 (event_key,symbol,yahoo_symbol,signal_type,direction,signal_price,
-                 signal_time_ist,created_at_ist,current_price_time_ist,data_status,status,outcome)
-                VALUES (?,?,?,?,?,?,?,?,?,'EARLY WATCH','WATCH','NOT A TRADE')""", early_watch_rows)
+                 signal_time_ist,created_at_ist,current_price_time_ist,data_status,status,outcome,stage)
+                VALUES (?,?,?,?,?,?,?,?,?,'EARLY WATCH','WATCH','NOT A TRADE','STAGE 1 WATCH')""", early_watch_rows)
         return conn.total_changes - before
 
 
@@ -6008,6 +6225,7 @@ def _capture_all_dashboard_events(result, reference_time=None):
             counts[name] = fn(result, reference_time=reference_time)
         except Exception as exc:
             counts[name] = f"error: {str(exc)[:80]}"
+            _LOGGER.exception("Dashboard event capture '%s' failed", name)
     try:
         _prune_event_ledgers()
         cut = (pd.Timestamp.now(tz=IST) - pd.Timedelta(days=14)).isoformat(timespec="seconds")
@@ -6681,9 +6899,10 @@ def show_ai_multi_agent_scanner(client=None):
                 if news_enabled else "News disabled"
             )
         elif news_enabled:
-            candidates = result[result["Final Signal"].isin(
-                ["BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL"]
-            )].head(news_limit)
+            _stage1_final = result.get("Stage 1 Final Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str).str.upper()
+            _stage1_action = result.get("Stage 1 Action Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str).str.upper()
+            _news_shortlist = _stage1_final.isin(("BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL")) | _stage1_action.str.startswith(("PRE-BIG BUY", "PRE-BIG SELL", "BUY CONFIRMED", "SELL CONFIRMED"))
+            candidates = result.loc[_news_shortlist].head(news_limit)
             news_map = {}
             if len(candidates):
                 news_bar = st.progress(0.0)
@@ -6902,71 +7121,19 @@ def show_ai_multi_agent_scanner(client=None):
     info = st.session_state.get("multi_agent_scan_info", {})
     _scan_stamp = info.get("completed_at") or datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     result["Scan Time (IST)"] = _scan_stamp
-    # FINAL PROMOTION GATE — Stage 2 is the sole source of Final BUY / SELL.
-    # Stage 1 must show the original pre-1H/5M-gate agent / big-move result,
-    # not the already restricted Final Signal. The detailed liquidity fields
-    # (1H→5M Signal / Confirmation / sweep columns) remain alongside it.
-    result["Stage 1 Final Signal"] = result.get(
-        "Legacy Final Signal", result.get("Final Signal", pd.Series("WAIT", index=result.index))
-    ).fillna("WAIT").astype(str)
-    result["Stage 1 Action Signal"] = result.get(
-        "Legacy Action Signal", result.get("Action Signal", pd.Series("WAIT", index=result.index))
-    ).fillna("WAIT").astype(str)
+    # Stage-2 was already finalized inside _make_result_row before the worker
+    # captures events. UI reruns must be display-only and never promote signals.
+    if "Stage 1 Final Signal" not in result.columns:
+        result["Stage 1 Final Signal"] = result.get("Legacy Final Signal", "WAIT")
+    if "Stage 1 Action Signal" not in result.columns:
+        result["Stage 1 Action Signal"] = result.get("Legacy Action Signal", "WAIT")
+    if "Second Stage Signal" not in result.columns:
+        result["Second Stage Signal"] = result.get("Final Signal", "WAIT")
+    if "Second Stage Status" not in result.columns:
+        result["Second Stage Status"] = "LEGACY ROW — RE-SCAN TO VALIDATE"
+    if "Stage" not in result.columns:
+        result["Stage"] = "LEGACY / UNKNOWN"
 
-    def _second_stage_report_gate(row):
-        candidate = str(row.get("Second Stage Candidate", "NO") or "NO").strip().upper() == "YES"
-        quality = str(row.get("Data Quality", "FAIL") or "FAIL").strip().upper() == "PASS"
-        fib_signal = str(row.get("Fib EMA Reversal", "WAIT") or "WAIT").strip().upper()
-        ema = str(row.get("EMA Trend Check", "") or "").strip().upper()
-        vp = str(row.get("Volume Profile Check", "NOT RUN") or "NOT RUN").strip().upper()
-        direction = "BUY" if fib_signal == "BUY REVERSAL" else "SELL" if fib_signal == "SELL REVERSAL" else "WAIT"
-        vp_ok = (direction == "BUY" and vp == "BULLISH") or (direction == "SELL" and vp == "BEARISH")
-        ema_ok = (direction == "BUY" and ema == "BULLISH") or (direction == "SELL" and ema == "BEARISH")
-        fib_distance = pd.to_numeric(pd.Series([row.get("Fib Distance %")]), errors="coerce").iloc[0]
-        fib_ok = bool(np.isfinite(fib_distance) and float(fib_distance) <= 0.35)
-        if not quality:
-            signal, status, reason = "WAIT", "DATA QUALITY FAIL", "Stage 2 rejected: Data Quality gate did not pass."
-        elif not candidate:
-            signal, status, reason = "WAIT", "FILTERED OUT — NOT STAGE-1 CANDIDATE", "Stage 2 was not run because this stock did not qualify in the Big-Move / liquidity shortlist."
-        elif direction in ("BUY", "SELL") and fib_ok and ema_ok and vp_ok:
-            signal, status = direction, "ALL CHECKS PASSED"
-            reason = f"{direction}: Fibonacci proximity + EMA trend + Volume Profile {vp} all agree."
-        else:
-            signal, status = "WAIT", "CONFIRMATION INCOMPLETE"
-            failed = []
-            if direction not in ("BUY", "SELL"): failed.append("Fib rejection not confirmed")
-            if not fib_ok: failed.append("price not within 0.35% of nearest Fib level")
-            if not ema_ok: failed.append("EMA trend not aligned")
-            if not vp_ok: failed.append(f"VP not aligned ({vp})")
-            reason = "; ".join(failed) or "All checks did not align."
-        return pd.Series({
-            "Second Stage Signal": signal, "Second Stage Status": status,
-            "Second Stage Direction": direction, "Second Stage Reason": reason,
-        })
-
-    _second_stage_report = result.apply(_second_stage_report_gate, axis=1)
-    for _col in _second_stage_report.columns:
-        result[_col] = _second_stage_report[_col]
-
-    # Only an all-checks-passed Stage-2 BUY/SELL is promoted. Everything else is WAIT.
-    _s2_final = result["Second Stage Signal"].fillna("WAIT").astype(str).str.strip().str.upper()
-    _quality_final = result.get("Data Quality", pd.Series("FAIL", index=result.index)).fillna("FAIL").astype(str).str.strip().str.upper()
-    result["Final Signal"] = np.where(_quality_final.ne("PASS"), "NO DATA", np.where(_s2_final.isin(("BUY", "SELL")), _s2_final, "WAIT"))
-    result["Action Signal"] = np.where(
-        _quality_final.ne("PASS"),
-        "NO DATA — " + result.get("Data Quality Reason", pd.Series("DATA QUALITY FAIL", index=result.index)).fillna("DATA QUALITY FAIL").astype(str),
-        np.where(_s2_final.eq("BUY"), "BUY — STAGE 2 FIB + EMA + VP CONFIRMED",
-                 np.where(_s2_final.eq("SELL"), "SELL — STAGE 2 FIB + EMA + VP CONFIRMED",
-                          "WAIT — STAGE 2 CONFIRMATION NOT COMPLETE"))
-    )
-    # Stage-1 entry levels must not leak into the final promoted signal.
-    _s2_entry = pd.to_numeric(result.get("Reversal Entry", pd.Series(np.nan, index=result.index)), errors="coerce")
-    _s2_stop = pd.to_numeric(result.get("Reversal Stop Loss", pd.Series(np.nan, index=result.index)), errors="coerce")
-    _s2_target = pd.to_numeric(result.get("Reversal Target", pd.Series(np.nan, index=result.index)), errors="coerce")
-    _promoted = _s2_final.isin(("BUY", "SELL")) & _quality_final.eq("PASS")
-    result["Entry Price"] = _s2_entry.where(_promoted)
-    result["Stop Loss"] = _s2_stop.where(_promoted)
-    result["Target Price"] = _s2_target.where(_promoted)
     # Keep the enriched result available to the existing report/export pipeline.
     st.session_state["multi_agent_results"] = result
     _csv_signature = (
@@ -7170,7 +7337,9 @@ def show_ai_multi_agent_scanner(client=None):
 
     # Second-stage chart audit uses only the completed Yahoo OHLCV-derived chart fields
     # already calculated for every symbol. It does not request screenshots or invent depth.
-    chart_review = result.apply(_final_chart_review, axis=1, result_type="expand")
+    _review_sig = (str(info.get("completed_at", "")), len(result),
+                   tuple(result.get("Final Signal", pd.Series(dtype=str)).astype(str).tolist()))
+    chart_review = _cached_row_apply(result, _final_chart_review, "ma_chart_review_cache", _review_sig)
     for _col in chart_review.columns:
         result[_col] = chart_review[_col]
 
@@ -7180,7 +7349,7 @@ def show_ai_multi_agent_scanner(client=None):
     def _post_scan_fib_ema_audit(row):
         quality = str(row.get("Data Quality", "FAIL") or "FAIL").strip().upper()
         raw_signal = str(row.get("Fib EMA Reversal", "WAIT") or "WAIT").strip().upper()
-        distance = pd.to_numeric(pd.Series([row.get("Fib Distance %")]), errors="coerce").iloc[0]
+        fib_ok = bool(row.get("Fib Within ATR Tolerance", False))
         ema_check = str(row.get("EMA Trend Check", "") or "").strip().upper()
         reason = str(row.get("Fib EMA Reversal Reason", "") or "").strip()
         if quality != "PASS":
@@ -7189,15 +7358,13 @@ def show_ai_multi_agent_scanner(client=None):
                 "Post-Scan Fib EMA Status": "DATA QUALITY FAIL",
                 "Post-Scan Fib EMA Report Reason": "Report audit skipped: Data Quality is not PASS.",
             })
-        if not np.isfinite(distance):
+        if row.get("Fib Distance ATR") is None:
             return pd.Series({
                 "Post-Scan Fib EMA Signal": "WAIT",
                 "Post-Scan Fib EMA Status": "INSUFFICIENT DATA",
-                "Post-Scan Fib EMA Report Reason": "Fibonacci distance is unavailable; no report-level confirmation.",
+                "Post-Scan Fib EMA Report Reason": "ATR-scaled Fibonacci distance is unavailable.",
             })
-        # Only carry an actionable signal into the final report when the
-        # underlying Fib proximity and EMA/timeframe checks are both present.
-        fib_ok = float(distance) <= 0.35
+        # Report mirrors the same ATR-scaled Fib + EMA decision used in Stage 2.
         ema_ok = (
             (raw_signal == "BUY REVERSAL" and ema_check == "BULLISH")
             or (raw_signal == "SELL REVERSAL" and ema_check == "BEARISH")
@@ -7214,7 +7381,9 @@ def show_ai_multi_agent_scanner(client=None):
             "Post-Scan Fib EMA Report Reason": reason or "Fibonacci + EMA conditions are not all confirmed.",
         })
 
-    _post_scan_audit = result.apply(_post_scan_fib_ema_audit, axis=1)
+    _post_sig_cache = (str(info.get("completed_at", "")), len(result),
+                       tuple(result.get("Fib EMA Reversal", pd.Series(dtype=str)).astype(str).tolist()))
+    _post_scan_audit = _cached_row_apply(result, _post_scan_fib_ema_audit, "ma_postscan_cache", _post_sig_cache)
     for _col in _post_scan_audit.columns:
         result[_col] = _post_scan_audit[_col]
 
@@ -7420,7 +7589,7 @@ def show_ai_multi_agent_scanner(client=None):
                 f"Chronological 80/20 holdout + {ai_bundle['metrics'].get('walk_forward_folds', 0)} expanding walk-forward folds • "
                 f"{ai_bundle['metrics']['train_samples']:,} train / {ai_bundle['metrics']['test_samples']:,} holdout • "
                 f"holdout balanced accuracy {ai_bundle['metrics']['balanced_accuracy']*100:.1f}% • {wf_text}. "
-                "Targets: next 3 completed 5M candles within the same session; deadband is max(0.10%, 0.8× ATR% × √3). RF vote fractions are uncalibrated model estimates, not probabilities, true odds or a guaranteed win rate."
+                "Targets: next 3 completed 5M candles within the same session; deadband is max(0.10%, 0.8× ATR% × √3). RF vote fractions are uncalibrated model estimates, not probabilities, true odds or a guaranteed win rate. Balanced accuracy is not trading performance; evaluate signal-level expectancy after brokerage, taxes, slippage and spread."
             )
             ai_apply_sig = (st.session_state.get("ma_scan_job_id"), ai_bundle.get("metrics", {}).get("trained_at"), len(result))
             if st.session_state.get("ma_ai_apply_sig") != ai_apply_sig:
@@ -7449,26 +7618,8 @@ def show_ai_multi_agent_scanner(client=None):
                 " Collect more completed 5M candle history and press TRAIN / REFRESH."
             )
 
-        # The worker captures each healthy batch. Only run a final capture on the
-        # scan-completion turn; widget reruns must not rebuild event ledgers.
-        try:
-            if run_scan_now and not st.session_state.get("ma_restored_from_db", False):
-                _capture_job = _scan_job_get(st.session_state.get("ma_scan_job_id"))
-                _capture_reference = (
-                    _as_ist_timestamp(_capture_job.get("updated_at"))
-                    if _capture_job else pd.Timestamp.now(tz=IST)
-                )
-                _cap = _capture_all_dashboard_events(result, reference_time=_capture_reference)
-                _n = lambda k: _cap.get(k) if isinstance(_cap.get(k), int) else 0
-                new_events, new_liquidity_events, new_volume_events = _n('signals'), _n('liquidity_sweeps'), _n('big_volume')
-                if new_events:
-                    st.caption(f"Live Dashboard: {new_events} new signal event(s) saved to SQLite.")
-                if new_liquidity_events:
-                    st.caption(f"Live Dashboard: {new_liquidity_events} new liquidity/sweep event(s) saved to SQLite.")
-                if new_volume_events:
-                    st.caption(f"Live Dashboard: {new_volume_events} new high-volume event(s) saved to SQLite.")
-        except Exception as event_exc:
-            st.warning(f"Live signal event save issue: {event_exc}")
+        # Event capture is performed once by the background worker after Stage-2
+        # finalization. Streamlit widget reruns never create a second capture pass.
 
         # Additive early signal report; does not alter existing BUY/SELL or Action Signal fields.
         st.subheader("⚡ EARLY SIGNAL DECISION — BEFORE MOVE + FALSE-SIGNAL FILTER")
@@ -7575,7 +7726,7 @@ def show_ai_multi_agent_scanner(client=None):
             "Minimum Best Stock Score", [75, 80, 85, 90], index=0, key="ma_best_min_score"
         )
         best_cols = [
-            "Symbol", "Best Stock Side", "Final Signal", "Action Signal", "Breakout Signal", "Best Stock Score",
+            "Symbol", "Best Stock Side", "Stage 1 Final Signal", "Final Signal", "Action Signal", "Breakout Signal", "Best Stock Score",
             "Best Stock Grade", "Entry Price", "Stop Loss", "Last Price",
             "Signal Time (IST)", "5M", "15M", "1H",
             "Best Stock Reason",
@@ -7604,9 +7755,13 @@ def show_ai_multi_agent_scanner(client=None):
         coverage_cols[4].metric("20M data", int((result["20M Status"] != "NO DATA").sum()))
 
         counts = result["Final Signal"].value_counts()
+        _stage1_actions = result.get("Stage 1 Action Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str).str.upper()
+        _prebuy_count_live = int(_stage1_actions.str.startswith("PRE-BIG BUY").sum())
+        _presell_count_live = int(_stage1_actions.str.startswith("PRE-BIG SELL").sum())
         metric_cols = st.columns(6)
         for col, label in zip(metric_cols, ["BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL", "WAIT", "NO DATA"]):
-            col.metric(label, int(counts.get(label, 0)))
+            count = _prebuy_count_live if label == "PRE-BIG BUY" else _presell_count_live if label == "PRE-BIG SELL" else int(counts.get(label, 0))
+            col.metric(label, count)
 
         filter_col1, filter_col2 = st.columns(2)
         with filter_col1:
@@ -7624,7 +7779,13 @@ def show_ai_multi_agent_scanner(client=None):
                 ],
                 key="ma_early_filter",
             )
-        view = result if signal_filter == "ALL" else result[result["Final Signal"] == signal_filter]
+        if signal_filter == "ALL":
+            view = result
+        elif signal_filter in ("PRE-BIG BUY", "PRE-BIG SELL"):
+            _stage1_actions = result.get("Stage 1 Action Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str).str.upper()
+            view = result.loc[_stage1_actions.str.startswith(signal_filter)].copy()
+        else:
+            view = result[result["Final Signal"] == signal_filter]
 
         # Liquidity filters use the completed 15M candle as the common reference.
         # Buy-side liquidity is above prior highs; sell-side liquidity is below prior lows.
