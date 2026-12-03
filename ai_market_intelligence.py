@@ -8,9 +8,9 @@ from zoneinfo import ZoneInfo
 
 # ============================================================
 # AI MARKET INTELLIGENCE
-# FYERS MARKET DATA + TECHNICAL ANALYSIS
+# YAHOO FINANCE MARKET DATA + TECHNICAL ANALYSIS
 # Existing app.py integration:
-# show_ai_market_intelligence(client)
+# show_ai_market_intelligence(client=None)
 # ============================================================
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -148,84 +148,118 @@ def _analyze_market(df):
     }
 
 
-def _fetch_fyers_data(client, symbol, resolution, days):
+def _normalize_yahoo_symbol(symbol):
+    """Convert common NSE/broker-style symbols to Yahoo Finance tickers."""
+    symbol = str(symbol or "").strip().upper()
+    if not symbol:
+        raise ValueError("Please enter a valid Yahoo Finance symbol.")
 
-    if client is None:
-        raise ValueError("FYERS client is not connected.")
+    # Accept common broker-style NSE symbols as input.
+    symbol = symbol.replace("NSE:", "").replace("-EQ", "")
+    if symbol in {"NIFTY", "NIFTY50", "NIFTY 50"}:
+        return "^NSEI"
+    if symbol in {"BANKNIFTY", "NIFTYBANK"}:
+        return "^NSEBANK"
+    if symbol in {"SENSEX"}:
+        return "^BSESN"
+    if symbol.startswith("^") or "." in symbol:
+        return symbol
+    return f"{symbol}.NS"
 
-    today = datetime.now(IST).date()
-    start_date = today - timedelta(days=days)
 
-    data = {
-        "symbol": symbol,
-        "resolution": str(resolution),
-        "date_format": "1",
-        "range_from": start_date.strftime("%Y-%m-%d"),
-        "range_to": today.strftime("%Y-%m-%d"),
-        "cont_flag": "1"
+def _fetch_yahoo_data(symbol, resolution, days):
+    """Fetch completed OHLCV candles from Yahoo Finance."""
+    try:
+        import yfinance as yf
+    except ImportError as exc:
+        raise ImportError(
+            "yfinance is not installed. Run: pip install yfinance>=0.2.50"
+        ) from exc
+
+    ticker = _normalize_yahoo_symbol(symbol)
+    interval_map = {
+        "1": "1m",
+        "5": "5m",
+        "15": "15m",
+        "30": "30m",
+        "60": "60m",
     }
+    interval = interval_map.get(str(resolution))
+    if interval is None:
+        raise ValueError(f"Unsupported timeframe: {resolution}")
 
-    response = client.history(data)
+    requested_days = max(1, int(days))
+    # Yahoo Finance intraday history limits.
+    max_days = {"1m": 7, "5m": 60, "15m": 60, "30m": 60, "60m": 730}
+    fetch_days = min(requested_days, max_days[interval])
 
-    if not isinstance(response, dict):
-        raise ValueError("Invalid FYERS response.")
-
-    if response.get("s") != "ok":
-        raise ValueError(
-            response.get("message", "FYERS data fetch failed.")
-        )
-
-    candles = response.get("candles", [])
-
-    if not candles:
-        raise ValueError("No candle data received from FYERS.")
-
-    df = pd.DataFrame(
-        candles,
-        columns=[
-            "timestamp",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume"
-        ]
+    raw = yf.download(
+        ticker,
+        period=f"{fetch_days}d",
+        interval=interval,
+        auto_adjust=False,
+        progress=False,
+        threads=False,
+        prepost=False,
     )
 
-    df["datetime"] = pd.to_datetime(
-        df["timestamp"], unit="s", utc=True
-    ).dt.tz_convert("Asia/Kolkata")
+    if raw is None or raw.empty:
+        raise ValueError(
+            f"No Yahoo Finance candles received for {ticker}. "
+            "Check the symbol or Yahoo intraday data availability."
+        )
 
-    numeric_columns = [
-        "open", "high", "low", "close", "volume"
-    ]
+    # yfinance may return MultiIndex columns even for a single ticker.
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
 
-    for col in numeric_columns:
+    raw = raw.rename(columns={
+        "Open": "open",
+        "High": "high",
+        "Low": "low",
+        "Close": "close",
+        "Volume": "volume",
+    })
+
+    required = ["open", "high", "low", "close", "volume"]
+    missing = [col for col in required if col not in raw.columns]
+    if missing:
+        raise ValueError(f"Yahoo Finance response is missing columns: {missing}")
+
+    df = raw[required].copy()
+    idx = pd.to_datetime(df.index)
+    if idx.tz is None:
+        # Yahoo timestamps are normally exchange-local aware; treat naive
+        # timestamps as UTC to avoid silently mixing time zones.
+        idx = idx.tz_localize("UTC")
+    idx = idx.tz_convert("Asia/Kolkata")
+
+    df["datetime"] = idx
+    df = df.reset_index(drop=True)
+
+    for col in required:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df = df.dropna(subset=numeric_columns)
-    df = df.sort_values("timestamp").drop_duplicates(
-        subset=["timestamp"]
+    df = df.dropna(subset=required)
+    df = df.sort_values("datetime").drop_duplicates(
+        subset=["datetime"]
     ).reset_index(drop=True)
 
     # Exclude the currently forming candle.
     now = datetime.now(IST)
     candle_minutes = int(resolution)
-
-    if candle_minutes > 0:
-        candle_close_time = (
-            df["datetime"] +
-            pd.to_timedelta(candle_minutes, unit="m")
-        )
-
-        df = df[candle_close_time <= now].copy()
+    candle_close_time = (
+        df["datetime"] + pd.to_timedelta(candle_minutes, unit="m")
+    )
+    df = df[candle_close_time <= now].copy()
 
     if len(df) < 55:
         raise ValueError(
-            "Not enough completed candles. "
-            "Try a larger historical period."
+            f"Only {len(df)} completed candles received for {ticker}. "
+            "Yahoo Finance may have limited intraday history for this interval."
         )
 
+    df["timestamp"] = (df["datetime"].astype("int64") // 10**9).astype("int64")
     return df.reset_index(drop=True)
 
 
@@ -233,18 +267,14 @@ def _fetch_fyers_data(client, symbol, resolution, days):
 # MAIN STREAMLIT PAGE
 # ============================================================
 
-def show_ai_market_intelligence(client):
+def show_ai_market_intelligence(client=None):
 
     st.title("🧠 AI MARKET INTELLIGENCE")
 
     st.caption(
-        "FYERS-based technical market analysis "
+        "Yahoo Finance OHLCV only — no broker login or live order-book depth "
         "| EMA | RSI | Relative Volume | Breakout"
     )
-
-    if client is None:
-        st.error("FYERS client is not connected. Please login first.")
-        return
 
     st.divider()
 
@@ -252,8 +282,8 @@ def show_ai_market_intelligence(client):
 
     with col1:
         symbol = st.text_input(
-            "FYERS Symbol",
-            value="NSE:RELIANCE-EQ"
+            "Yahoo Finance Symbol (NSE: RELIANCE or RELIANCE.NS)",
+            value="RELIANCE"
         ).strip().upper()
 
     with col2:
@@ -286,14 +316,13 @@ def show_ai_market_intelligence(client):
     if run_analysis:
 
         if not symbol:
-            st.warning("Please enter a valid FYERS symbol.")
+            st.warning("Please enter a valid broker symbol.")
             return
 
         try:
-            with st.spinner("Fetching FYERS market data..."):
+            with st.spinner("Fetching Yahoo Finance market data..."):
 
-                df = _fetch_fyers_data(
-                    client,
+                df = _fetch_yahoo_data(
                     symbol,
                     timeframe,
                     history_days
