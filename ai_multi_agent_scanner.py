@@ -6971,6 +6971,51 @@ def show_ai_multi_agent_scanner(client=None):
     chart_review = result.apply(_final_chart_review, axis=1, result_type="expand")
     for _col in chart_review.columns:
         result[_col] = chart_review[_col]
+
+    # POST-SCAN REPORT AUDIT: re-check the completed scan report using the
+    # Fibonacci/EMA fields already calculated from each symbol's OHLCV frames.
+    # This is deliberately separate from (and never overwrites) V18 Final Signal.
+    def _post_scan_fib_ema_audit(row):
+        quality = str(row.get("Data Quality", "FAIL") or "FAIL").strip().upper()
+        raw_signal = str(row.get("Fib EMA Reversal", "WAIT") or "WAIT").strip().upper()
+        distance = pd.to_numeric(pd.Series([row.get("Fib Distance %")]), errors="coerce").iloc[0]
+        ema_check = str(row.get("EMA Trend Check", "") or "").strip().upper()
+        reason = str(row.get("Fib EMA Reversal Reason", "") or "").strip()
+        if quality != "PASS":
+            return pd.Series({
+                "Post-Scan Fib EMA Signal": "WAIT",
+                "Post-Scan Fib EMA Status": "DATA QUALITY FAIL",
+                "Post-Scan Fib EMA Report Reason": "Report audit skipped: Data Quality is not PASS.",
+            })
+        if not np.isfinite(distance):
+            return pd.Series({
+                "Post-Scan Fib EMA Signal": "WAIT",
+                "Post-Scan Fib EMA Status": "INSUFFICIENT DATA",
+                "Post-Scan Fib EMA Report Reason": "Fibonacci distance is unavailable; no report-level confirmation.",
+            })
+        # Only carry an actionable signal into the final report when the
+        # underlying Fib proximity and EMA/timeframe checks are both present.
+        fib_ok = float(distance) <= 0.35
+        ema_ok = (
+            (raw_signal == "BUY REVERSAL" and ema_check == "BULLISH")
+            or (raw_signal == "SELL REVERSAL" and ema_check == "BEARISH")
+        )
+        if raw_signal in ("BUY REVERSAL", "SELL REVERSAL") and fib_ok and ema_ok:
+            return pd.Series({
+                "Post-Scan Fib EMA Signal": raw_signal,
+                "Post-Scan Fib EMA Status": "CONFIRMED BY REPORT CHECK",
+                "Post-Scan Fib EMA Report Reason": reason or "Fib proximity and EMA checks passed in the completed scan report.",
+            })
+        return pd.Series({
+            "Post-Scan Fib EMA Signal": "WAIT",
+            "Post-Scan Fib EMA Status": "NOT CONFIRMED",
+            "Post-Scan Fib EMA Report Reason": reason or "Fibonacci + EMA conditions are not all confirmed.",
+        })
+
+    _post_scan_audit = result.apply(_post_scan_fib_ema_audit, axis=1)
+    for _col in _post_scan_audit.columns:
+        result[_col] = _post_scan_audit[_col]
+
     st.session_state["multi_agent_results"] = result
     # Refresh the full CSV after the additive chart-review columns are attached.
     try:
@@ -6980,6 +7025,36 @@ def show_ai_multi_agent_scanner(client=None):
     with chart_tab:
         st.markdown("#### 🧾 FINAL CHART ANALYSIS — SHORTLIST REVIEW")
         st.caption("Automatic OHLCV chart audit: Data Quality + 5M/15M/1H trend + 1H liquidity/5M confirmation + 18th Agent + valid Entry/SL/1.5R Target. Score is a screening score, not a probability.")
+
+        st.markdown("#### 📐 POST-SCAN REPORT CHECK — FIBONACCI + EMA SIGNALS")
+        _post_sig = result.get("Post-Scan Fib EMA Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str).str.upper()
+        _post_buy = result.loc[_post_sig.eq("BUY REVERSAL")].copy()
+        _post_sell = result.loc[_post_sig.eq("SELL REVERSAL")].copy()
+        _post_wait = int((~_post_sig.isin(("BUY REVERSAL", "SELL REVERSAL"))).sum())
+        _p1, _p2, _p3 = st.columns(3)
+        _p1.metric("REPORT BUY REVERSAL", len(_post_buy))
+        _p2.metric("REPORT SELL REVERSAL", len(_post_sell))
+        _p3.metric("REPORT WAIT", _post_wait)
+        _post_cols = [c for c in [
+            "Symbol", "Last Price", "Post-Scan Fib EMA Signal", "Post-Scan Fib EMA Status",
+            "Reversal Entry", "Reversal Stop Loss", "Reversal Target", "Fib Nearest Level",
+            "Fib Distance %", "EMA 9 (5M)", "EMA 21 (5M)", "EMA 50 (5M)",
+            "EMA 9 (15M)", "EMA 21 (15M)", "EMA 9 (1H)", "EMA 21 (1H)",
+            "EMA Trend Check", "Post-Scan Fib EMA Report Reason", "Data Quality",
+        ] if c in result.columns]
+        _post_actionable = result.loc[_post_sig.isin(("BUY REVERSAL", "SELL REVERSAL"))].copy()
+        if not _post_actionable.empty:
+            st.dataframe(_post_actionable[_post_cols].head(200), hide_index=True, **_stretch())
+        else:
+            st.info("Scan report పూర్తయింది. Fibonacci + EMA రెండూ confirm అయిన BUY/SELL reversal ప్రస్తుతం లేదు — WAIT.")
+        with st.expander("All scanned stocks — Fibonacci + EMA report audit", expanded=False):
+            st.dataframe(result[_post_cols].head(500), hide_index=True, **_stretch())
+        st.download_button(
+            "⬇️ Download Post-Scan Fibonacci + EMA Signals (CSV)",
+            result[_post_cols].to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"post_scan_fib_ema_{info.get('file_stamp', datetime.now(IST).strftime('%Y%m%d_%H%M%S'))}.csv",
+            mime="text/csv", key="ma_post_scan_fib_ema_csv",
+        )
         _confirmed_chart = result[result["Final Chart Decision"].isin(["CONFIRMED BUY", "CONFIRMED SELL"])].copy()
         _watch_chart = result[result["Final Chart Decision"].eq("WAIT")].copy()
         _chart_no_data = result[result["Final Chart Decision"].eq("NO DATA")].copy()
@@ -6996,7 +7071,8 @@ def show_ai_multi_agent_scanner(client=None):
             "Fib EMA Reversal", "Reversal Direction", "Reversal Entry",
             "Reversal Stop Loss", "Reversal Target", "Fib Nearest Level",
             "Fib Distance %", "EMA 9 (5M)", "EMA 21 (5M)", "EMA 50 (5M)",
-            "EMA Trend Check", "Fib EMA Reversal Reason",
+            "EMA Trend Check", "Fib EMA Reversal Reason", "Post-Scan Fib EMA Signal",
+            "Post-Scan Fib EMA Status", "Post-Scan Fib EMA Report Reason",
         ] if c in result.columns]
         st.markdown("**Confirmed Final Report**")
         if not _confirmed_chart.empty:
