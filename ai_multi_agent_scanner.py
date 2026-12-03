@@ -3952,6 +3952,79 @@ def _best_stock_analyst(row):
     }
 
 
+
+def _final_chart_review(row):
+    """Second-stage OHLCV chart audit for shortlisted rows; never upgrades a WATCH to a trade."""
+    quality = str(row.get("Data Quality", "FAIL") or "FAIL").strip().upper()
+    signal = str(row.get("Final Signal", "WAIT") or "WAIT").strip().upper()
+    d5 = str(row.get("5M", "WAIT") or "WAIT").strip().upper()
+    d15 = str(row.get("15M", "WAIT") or "WAIT").strip().upper()
+    d1h = str(row.get("1H", "WAIT") or "WAIT").strip().upper()
+    liq_confirm = str(row.get("1H→5M Confirmation", "NOT CONFIRMED") or "NOT CONFIRMED").strip().upper()
+    best_filter = str(row.get("Best Stock Filter", "REJECT") or "REJECT").strip().upper()
+    best_score = _safe_num(row.get("Best Stock Score"), 0.0)
+    strength = _safe_num(row.get("Confirmation Strength %"), 0.0)
+    rvol = _safe_num(row.get("1H→5M Confirm RVOL"), 0.0)
+    entry = _safe_num(row.get("Entry Price"), np.nan)
+    stop = _safe_num(row.get("Stop Loss"), np.nan)
+    target = _safe_num(row.get("Target Price"), np.nan)
+    stamp = row.get("Signal Time (IST)")
+    if quality != "PASS":
+        decision, status = "NO DATA", "REJECTED"
+        reasons = [str(row.get("Data Quality Reason", "Data Quality gate failed"))]
+    elif signal not in ("BUY", "SELL"):
+        decision, status = "WAIT", "WATCH ONLY"
+        reasons = ["V18 strict Final Signal is not BUY/SELL"]
+        if str(row.get("Action Signal", "")).upper().startswith(("PRE-BIG", "BREAKOUT", "BREAKDOWN", "SWEEP")):
+            reasons.append("Early / event signal is not treated as a confirmed entry")
+    else:
+        expected = signal
+        aligned = (d5 == expected and d15 == expected and d1h == expected)
+        opposite = any(x in ("BUY", "SELL") and x != expected for x in (d5, d15, d1h))
+        valid_risk = (
+            np.isfinite(entry) and np.isfinite(stop) and np.isfinite(target)
+            and entry > 0 and stop > 0 and target > 0
+            and ((expected == "BUY" and stop < entry < target)
+                 or (expected == "SELL" and target < entry < stop))
+        )
+        checks = [
+            (liq_confirm == "CONFIRMED", "1H liquidity sweep + completed 5M confirmation"),
+            (aligned, f"5M/15M/1H alignment ({d5}/{d15}/{d1h})"),
+            (not opposite, "No opposite timeframe trend"),
+            (best_filter == "PASS" and best_score >= 75, f"18th analyst qualification ({best_score:.0f}/100)"),
+            (valid_risk, "Valid entry / stop / 1.5R target"),
+        ]
+        failed = [label for ok, label in checks if not ok]
+        if not failed:
+            decision, status = f"CONFIRMED {expected}", "PASSED ALL CHART CHECKS"
+            reasons = [
+                "V18 strict signal + 1H→5M confirmation",
+                f"Three timeframe alignment; analyst score {best_score:.0f}/100",
+                f"Confirmation strength {strength:.0f}; confirmation RVOL {rvol:.2f}x",
+            ]
+        else:
+            decision, status = "WAIT", "CHART REVIEW NOT PASSED"
+            reasons = ["Failed: " + "; ".join(failed)]
+    # This is a screening score, not a probability or measured win rate.
+    score = int(round(max(0, min(100, 0.45 * best_score + 0.35 * strength
+                               + 10 * min(max(rvol, 0), 3) / 3
+                               + (10 if liq_confirm == "CONFIRMED" else 0)))))
+    if decision not in ("CONFIRMED BUY", "CONFIRMED SELL"):
+        entry_out = stop_out = target_out = None
+    else:
+        entry_out, stop_out, target_out = entry, stop, target
+    return {
+        "Chart Review Status": status,
+        "Chart Review Score": score,
+        "Chart Review Reason": " • ".join(reasons),
+        "Final Chart Decision": decision,
+        "Final Chart Entry": entry_out,
+        "Final Chart Stop Loss": stop_out,
+        "Final Chart Target": target_out,
+        "Final Chart Signal Time (IST)": stamp,
+    }
+
+
 def _direction_movement(row):
     """Summarise direct trend and per-timeframe Pre-Big Movement agent votes."""
     directions = []
@@ -4554,6 +4627,16 @@ def _build_excel(result, stamp):
         buffer = io.BytesIO()
         with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
             result.to_excel(writer, index=False, sheet_name="AI Scanner")
+            if "Final Chart Decision" in result.columns:
+                chart_cols = [c for c in [
+                    "Symbol", "Universe", "Final Chart Decision", "Chart Review Status",
+                    "Chart Review Score", "Last Price", "Final Chart Entry",
+                    "Final Chart Stop Loss", "Final Chart Target",
+                    "Final Chart Signal Time (IST)", "5M", "15M", "1H",
+                    "1H→5M Confirmation", "1H→5M Confirm RVOL",
+                    "Best Stock Score", "Chart Review Reason",
+                ] if c in result.columns]
+                result[chart_cols].to_excel(writer, index=False, sheet_name="Final Chart Report")
             sig = result.get("Action Signal", pd.Series(dtype=str)).fillna("WAIT").astype(str).str.upper()
             cnt = lambda prefix: int(sig.str.startswith(prefix).sum())
             dash_rows = [
@@ -6575,9 +6658,9 @@ def show_ai_multi_agent_scanner(client=None):
     _wait_count = int(_final.eq("WAIT").sum())
     _fail_count = int((~_quality.eq("PASS")).sum())
 
-    final_tab, big_tab, liquidity_tab, reversal_tab, summary_tab = st.tabs([
+    final_tab, big_tab, liquidity_tab, reversal_tab, summary_tab, chart_tab = st.tabs([
         "1️⃣ FINAL BUY / SELL", "2️⃣ BIG BUY / BIG SELL", "3️⃣ LIQUIDITY",
-        "4️⃣ REVERSAL", "5️⃣ SCAN SUMMARY",
+        "4️⃣ REVERSAL", "5️⃣ SCAN SUMMARY", "6️⃣ FINAL CHART REPORT",
     ])
 
     with final_tab:
@@ -6709,6 +6792,51 @@ def show_ai_multi_agent_scanner(client=None):
             sm2.metric("Saved Scan Rows", f"{scan_count:,}")
             sm3.metric("Memory Symbols", f"{memory_symbols:,}")
             st.caption(f"Local SQLite: {MEMORY_DB_PATH.name} • Auto Scan: {'ON' if st.session_state.get('ma_auto_scan', False) else 'OFF'} • Batches: {info.get('batches', 'N/A')} • Symbols: {info.get('source_symbols', 'N/A')}")
+
+    # Second-stage chart audit uses only the completed Yahoo OHLCV-derived chart fields
+    # already calculated for every symbol. It does not request screenshots or invent depth.
+    chart_review = result.apply(_final_chart_review, axis=1, result_type="expand")
+    for _col in chart_review.columns:
+        result[_col] = chart_review[_col]
+    st.session_state["multi_agent_results"] = result
+    # Refresh the full CSV after the additive chart-review columns are attached.
+    try:
+        st.session_state["multi_agent_csv"] = result.to_csv(index=False).encode("utf-8-sig")
+    except Exception:
+        pass
+    with chart_tab:
+        st.markdown("#### 🧾 FINAL CHART ANALYSIS — SHORTLIST REVIEW")
+        st.caption("Automatic OHLCV chart audit: Data Quality + 5M/15M/1H trend + 1H liquidity/5M confirmation + 18th Agent + valid Entry/SL/1.5R Target. Score is a screening score, not a probability.")
+        _confirmed_chart = result[result["Final Chart Decision"].isin(["CONFIRMED BUY", "CONFIRMED SELL"])].copy()
+        _watch_chart = result[result["Final Chart Decision"].eq("WAIT")].copy()
+        _chart_no_data = result[result["Final Chart Decision"].eq("NO DATA")].copy()
+        c1, c2, c3 = st.columns(3)
+        c1.metric("CONFIRMED BUY", int(result["Final Chart Decision"].eq("CONFIRMED BUY").sum()))
+        c2.metric("CONFIRMED SELL", int(result["Final Chart Decision"].eq("CONFIRMED SELL").sum()))
+        c3.metric("WAIT / NO DATA", int(len(_watch_chart) + len(_chart_no_data)))
+        _chart_cols = [c for c in [
+            "Symbol", "Universe", "Final Chart Decision", "Chart Review Status",
+            "Chart Review Score", "Last Price", "Final Chart Entry",
+            "Final Chart Stop Loss", "Final Chart Target", "Final Chart Signal Time (IST)",
+            "5M", "15M", "1H", "1H→5M Confirmation", "1H→5M Confirm RVOL",
+            "Best Stock Score", "Chart Review Reason",
+        ] if c in result.columns]
+        st.markdown("**Confirmed Final Report**")
+        if not _confirmed_chart.empty:
+            _confirmed_chart = _confirmed_chart.sort_values("Chart Review Score", ascending=False)
+            st.dataframe(_confirmed_chart[_chart_cols].head(200), hide_index=True, **_stretch())
+        else:
+            st.info("ప్రస్తుతం అన్ని chart checks pass అయిన CONFIRMED BUY / SELL లేదు. WAIT సరైన ఫలితం.")
+        with st.expander(f"WAIT / Rejected Chart Reviews ({len(_watch_chart) + len(_chart_no_data)})", expanded=False):
+            _waiting = pd.concat([_watch_chart, _chart_no_data], axis=0)
+            if not _waiting.empty:
+                st.dataframe(_waiting[_chart_cols].head(300), hide_index=True, **_stretch())
+        st.download_button(
+            "⬇️ Download Final Chart Report (CSV)",
+            result[_chart_cols].to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"final_chart_report_{info.get('file_stamp', datetime.now(IST).strftime('%Y%m%d_%H%M%S'))}.csv",
+            mime="text/csv", key="ma_final_chart_csv",
+        )
 
     with st.expander("🔎 DETAILED REPORTS — LIQUIDITY, AI, BIG MOVE & AGENT DETAILS", expanded=False):
         candle_count, scan_count, memory_symbols = _memory_stats()
