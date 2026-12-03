@@ -6,7 +6,7 @@ Yahoo Finance batch edition — advanced movement + false-breakout audit + Live 
 - Yahoo Finance supplies all OHLCV candles and technical-analysis data.
 - Yahoo Finance is the only market-data provider; no external broker depth/API depth dependency.
 - Data Quality Gate + 15M Market Regime context before the 17-agent decision.
-- 17 OHLCV rule-based agents on completed 5M, 15M and 1H candles; live BUY/SELL requires 1H liquidity sweep + next completed 5M confirmation; entry = 5M confirm close and no opposite 1H trend.
+- Stage 1: 17 OHLCV agents + 1H liquidity sweep / next completed 5M confirmation shortlist. Stage 2 is the sole Final BUY/SELL gate: Fibonacci rejection + EMA alignment + approximate OHLCV Volume Profile must all agree.
 - Directional UP/DOWN early pre-move watch using completed 5M candles + 15M alignment.
 - Separate 20-candle 1M compression / volume buildup / breakout detector.
 - Advanced Big Movement module: compression, directional pressure, breakout failure risk, retest and continuation context.
@@ -4913,18 +4913,20 @@ def _build_excel(result, stamp):
                     "Best Stock Score", "Chart Review Reason",
                 ] if c in result.columns]
                 result[chart_cols].to_excel(writer, index=False, sheet_name="Final Chart Report")
-            sig = result.get("Action Signal", pd.Series(dtype=str)).fillna("WAIT").astype(str).str.upper()
-            cnt = lambda prefix: int(sig.str.startswith(prefix).sum())
+            sig = result.get("Final Signal", pd.Series(dtype=str)).fillna("WAIT").astype(str).str.upper()
+            stage1_action = result.get("Stage 1 Action Signal", pd.Series(dtype=str)).fillna("WAIT").astype(str).str.upper()
+            cnt = lambda prefix: int(sig.eq(prefix).sum())
+            stage1_cnt = lambda prefix: int(stage1_action.str.startswith(prefix).sum())
             dash_rows = [
                 ["NSE AI PRO V18 — ADVANCED BIG MOVEMENT DASHBOARD", ""],
                 ["Generated (IST)", stamp.strftime("%Y-%m-%d %H:%M:%S IST")],
                 ["Total Stocks Scanned", int(len(result))],
-                ["BUY", cnt("BUY")],
-                ["SELL", cnt("SELL")],
-                ["SWEEP UP", cnt("SWEEP UP")],
-                ["SWEEP DOWN", cnt("SWEEP DOWN")],
-                ["BREAKOUT", cnt("BREAKOUT")],
-                ["BREAKDOWN", cnt("BREAKDOWN")],
+                ["FINAL STAGE-2 BUY", cnt("BUY")],
+                ["FINAL STAGE-2 SELL", cnt("SELL")],
+                ["STAGE-1 SWEEP UP", stage1_cnt("SWEEP UP")],
+                ["STAGE-1 SWEEP DOWN", stage1_cnt("SWEEP DOWN")],
+                ["STAGE-1 BREAKOUT", stage1_cnt("BREAKOUT")],
+                ["STAGE-1 BREAKDOWN", stage1_cnt("BREAKDOWN")],
                 ["WAIT", cnt("WAIT")],
                 ["", ""],
                 ["TOP QUALIFIED STOCKS", ""],
@@ -4933,16 +4935,14 @@ def _build_excel(result, stamp):
                 writer, index=False, header=False, sheet_name="Dashboard", startrow=0
             )
             top_cols = [c for c in [
-                "Symbol", "Action Signal", "Final Signal", "Best Stock Score",
+                "Symbol", "Stage 1 Action Signal", "Stage 1 Final Signal", "Final Signal", "Second Stage Status", "Best Stock Score",
                 "Confirmation Strength %", "Last Price", "Buy-side Liquidity", "Buy-side Liquidity Time (IST)",
                 "Sell-side Liquidity", "Sell-side Liquidity Time (IST)", "Upside Sweep", "Upside Sweep Time (IST)",
                 "Downside Sweep", "Downside Sweep Time (IST)", "Breakout Signal",
                 "Multi-TF Breakout", "Breakout Retest", "AI Direction",
                 "AI Up Model Estimate %", "AI Down Model Estimate %", "AI Brain Signal",
             ] if c in result.columns]
-            top = result.copy()
-            if "Best Stock Filter" in top.columns:
-                top = top[top["Best Stock Filter"] == "PASS"]
+            top = result[result.get("Final Signal", pd.Series("WAIT", index=result.index)).isin(("BUY", "SELL"))].copy()
             if "Best Stock Score" in top.columns:
                 top = top.sort_values("Best Stock Score", ascending=False)
             top[top_cols].head(15).to_excel(
@@ -4958,7 +4958,7 @@ def _build_excel(result, stamp):
 
             final_col = result.get("Final Signal", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()
             action_col = result.get("Action Signal", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()
-            _write_filtered_sheet("BUY_SELL", result[final_col.str.contains(r"^(?:BUY|SELL)", regex=True) | action_col.str.contains(r"^(?:BUY|SELL)", regex=True)])
+            _write_filtered_sheet("BUY_SELL", result[final_col.isin(("BUY", "SELL"))])
             pre_mask = result.get("PRE-BIG Status", pd.Series("", index=result.index)).fillna("").astype(str).str.contains("PRE-BIG|BREAKOUT CONFIRMED|BREAKDOWN CONFIRMED", case=False, regex=True)
             _write_filtered_sheet("PRE_BIG", result[pre_mask])
             amd = result.get("AMD Stage", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()
@@ -6902,6 +6902,65 @@ def show_ai_multi_agent_scanner(client=None):
     info = st.session_state.get("multi_agent_scan_info", {})
     _scan_stamp = info.get("completed_at") or datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     result["Scan Time (IST)"] = _scan_stamp
+    # FINAL PROMOTION GATE — Stage 2 is the sole source of Final BUY / SELL.
+    # Preserve the original Stage-1 result in separate columns for auditability.
+    result["Stage 1 Final Signal"] = result.get("Final Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str)
+    result["Stage 1 Action Signal"] = result.get("Action Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str)
+
+    def _second_stage_report_gate(row):
+        candidate = str(row.get("Second Stage Candidate", "NO") or "NO").strip().upper() == "YES"
+        quality = str(row.get("Data Quality", "FAIL") or "FAIL").strip().upper() == "PASS"
+        fib_signal = str(row.get("Fib EMA Reversal", "WAIT") or "WAIT").strip().upper()
+        ema = str(row.get("EMA Trend Check", "") or "").strip().upper()
+        vp = str(row.get("Volume Profile Check", "NOT RUN") or "NOT RUN").strip().upper()
+        direction = "BUY" if fib_signal == "BUY REVERSAL" else "SELL" if fib_signal == "SELL REVERSAL" else "WAIT"
+        vp_ok = (direction == "BUY" and vp == "BULLISH") or (direction == "SELL" and vp == "BEARISH")
+        ema_ok = (direction == "BUY" and ema == "BULLISH") or (direction == "SELL" and ema == "BEARISH")
+        fib_distance = pd.to_numeric(pd.Series([row.get("Fib Distance %")]), errors="coerce").iloc[0]
+        fib_ok = bool(np.isfinite(fib_distance) and float(fib_distance) <= 0.35)
+        if not quality:
+            signal, status, reason = "WAIT", "DATA QUALITY FAIL", "Stage 2 rejected: Data Quality gate did not pass."
+        elif not candidate:
+            signal, status, reason = "WAIT", "FILTERED OUT — NOT STAGE-1 CANDIDATE", "Stage 2 was not run because this stock did not qualify in the Big-Move / liquidity shortlist."
+        elif direction in ("BUY", "SELL") and fib_ok and ema_ok and vp_ok:
+            signal, status = direction, "ALL CHECKS PASSED"
+            reason = f"{direction}: Fibonacci proximity + EMA trend + Volume Profile {vp} all agree."
+        else:
+            signal, status = "WAIT", "CONFIRMATION INCOMPLETE"
+            failed = []
+            if direction not in ("BUY", "SELL"): failed.append("Fib rejection not confirmed")
+            if not fib_ok: failed.append("price not within 0.35% of nearest Fib level")
+            if not ema_ok: failed.append("EMA trend not aligned")
+            if not vp_ok: failed.append(f"VP not aligned ({vp})")
+            reason = "; ".join(failed) or "All checks did not align."
+        return pd.Series({
+            "Second Stage Signal": signal, "Second Stage Status": status,
+            "Second Stage Direction": direction, "Second Stage Reason": reason,
+        })
+
+    _second_stage_report = result.apply(_second_stage_report_gate, axis=1)
+    for _col in _second_stage_report.columns:
+        result[_col] = _second_stage_report[_col]
+
+    # Only an all-checks-passed Stage-2 BUY/SELL is promoted. Everything else is WAIT.
+    _s2_final = result["Second Stage Signal"].fillna("WAIT").astype(str).str.strip().str.upper()
+    _quality_final = result.get("Data Quality", pd.Series("FAIL", index=result.index)).fillna("FAIL").astype(str).str.strip().str.upper()
+    result["Final Signal"] = np.where(_quality_final.ne("PASS"), "NO DATA", np.where(_s2_final.isin(("BUY", "SELL")), _s2_final, "WAIT"))
+    result["Action Signal"] = np.where(
+        _quality_final.ne("PASS"),
+        "NO DATA — " + result.get("Data Quality Reason", pd.Series("DATA QUALITY FAIL", index=result.index)).fillna("DATA QUALITY FAIL").astype(str),
+        np.where(_s2_final.eq("BUY"), "BUY — STAGE 2 FIB + EMA + VP CONFIRMED",
+                 np.where(_s2_final.eq("SELL"), "SELL — STAGE 2 FIB + EMA + VP CONFIRMED",
+                          "WAIT — STAGE 2 CONFIRMATION NOT COMPLETE"))
+    )
+    # Stage-1 entry levels must not leak into the final promoted signal.
+    _s2_entry = pd.to_numeric(result.get("Reversal Entry", pd.Series(np.nan, index=result.index)), errors="coerce")
+    _s2_stop = pd.to_numeric(result.get("Reversal Stop Loss", pd.Series(np.nan, index=result.index)), errors="coerce")
+    _s2_target = pd.to_numeric(result.get("Reversal Target", pd.Series(np.nan, index=result.index)), errors="coerce")
+    _promoted = _s2_final.isin(("BUY", "SELL")) & _quality_final.eq("PASS")
+    result["Entry Price"] = _s2_entry.where(_promoted)
+    result["Stop Loss"] = _s2_stop.where(_promoted)
+    result["Target Price"] = _s2_target.where(_promoted)
     # Keep the enriched result available to the existing report/export pipeline.
     st.session_state["multi_agent_results"] = result
     _csv_signature = (
@@ -6947,7 +7006,7 @@ def show_ai_multi_agent_scanner(client=None):
         m3.metric("DATA QUALITY FAIL", _fail_count)
         final_view = _pass.loc[_final.isin(("BUY", "SELL"))].copy()
         final_cols = [c for c in [
-            "Symbol", "Final Signal", "Action Signal", "Last Price", "Entry Price",
+            "Symbol", "Final Signal", "Action Signal", "Stage 1 Final Signal", "Stage 1 Action Signal", "Second Stage Status", "Second Stage Reason", "Last Price", "Entry Price",
             "Stop Loss", "Target Price", "1H→5M Confirmation", "1H→5M Signal",
             "1H→5M Confirm RVOL", "5M", "15M", "1H", "Best Stock Score",
             "Confirmation Strength %", "Signal Time (IST)", "Data Quality",
@@ -6958,8 +7017,8 @@ def show_ai_multi_agent_scanner(client=None):
                 final_view = final_view.sort_values(sort_cols, ascending=[False] * len(sort_cols))
             st.dataframe(final_view[final_cols].head(200), hide_index=True, **_stretch())
         else:
-            st.info("ప్రస్తుతం Data Quality PASS + strict 1H liquidity / completed 5M confirmation ఉన్న FINAL BUY / SELL లేదు. WAIT సరైన ఫలితం.")
-        st.caption("Final BUY/SELL అనేది strict V18 gate ప్రకారం మాత్రమే. PRE-BIG, SWEEP, BREAKOUT WATCHలను confirmed entryగా చూపించము.")
+            st.info("ప్రస్తుతం Stage 2లో Fibonacci + EMA + Volume Profile మూడు checks ఒకే directionలో pass అయిన FINAL BUY / SELL లేదు. WAIT సరైన ఫలితం.")
+        st.caption("Final BUY/SELL = Stage 2 all-checks-pass మాత్రమే. Stage 1 signals వేరే columnsలో audit కోసం preserve అవుతాయి.")
 
     with big_tab:
         st.markdown("#### 🚀 BIG BUY / BIG SELL — VOLUME + PRE-MOVE + IMPULSE")
@@ -7153,41 +7212,6 @@ def show_ai_multi_agent_scanner(client=None):
     for _col in _post_scan_audit.columns:
         result[_col] = _post_scan_audit[_col]
 
-    # Final Stage-2 gate: Stage-1 candidate + Fib + EMA + approximate Volume Profile.
-    def _second_stage_report_gate(row):
-        candidate = str(row.get("Second Stage Candidate", "NO") or "NO").upper() == "YES"
-        quality = str(row.get("Data Quality", "FAIL") or "FAIL").upper() == "PASS"
-        fib_signal = str(row.get("Fib EMA Reversal", "WAIT") or "WAIT").upper()
-        ema = str(row.get("EMA Trend Check", "") or "").upper()
-        vp = str(row.get("Volume Profile Check", "NOT RUN") or "NOT RUN").upper()
-        direction = "BUY" if fib_signal == "BUY REVERSAL" else "SELL" if fib_signal == "SELL REVERSAL" else "WAIT"
-        vp_ok = (direction == "BUY" and vp == "BULLISH") or (direction == "SELL" and vp == "BEARISH")
-        ema_ok = (direction == "BUY" and ema == "BULLISH") or (direction == "SELL" and ema == "BEARISH")
-        fib_distance = pd.to_numeric(pd.Series([row.get("Fib Distance %")]), errors="coerce").iloc[0]
-        fib_ok = np.isfinite(fib_distance) and float(fib_distance) <= 0.35
-        if not candidate:
-            signal, status, reason = "WAIT", "FILTERED OUT — NOT STAGE-1 CANDIDATE", "Stage 2 was not run because this stock did not qualify in the Big-Move / liquidity shortlist."
-        elif not quality:
-            signal, status, reason = "WAIT", "DATA QUALITY FAIL", "Stage 2 rejected: Data Quality gate did not pass."
-        elif direction in ("BUY", "SELL") and fib_ok and ema_ok and vp_ok:
-            signal, status = direction, "ALL CHECKS PASSED"
-            reason = f"{direction}: Fibonacci proximity + EMA trend + Volume Profile {vp} all agree."
-        else:
-            signal, status = "WAIT", "CONFIRMATION INCOMPLETE"
-            failed = []
-            if direction not in ("BUY", "SELL"): failed.append("Fib rejection not confirmed")
-            if not fib_ok: failed.append("price not within 0.35% of nearest Fib level")
-            if not ema_ok: failed.append("EMA trend not aligned")
-            if not vp_ok: failed.append(f"VP not aligned ({vp})")
-            reason = "; ".join(failed) or "All checks did not align."
-        return pd.Series({
-            "Second Stage Signal": signal, "Second Stage Status": status,
-            "Second Stage Direction": direction, "Second Stage Reason": reason,
-        })
-
-    _second_stage_report = result.apply(_second_stage_report_gate, axis=1)
-    for _col in _second_stage_report.columns:
-        result[_col] = _second_stage_report[_col]
 
     st.session_state["multi_agent_results"] = result
     # Refresh the full CSV after the additive chart-review columns are attached.
