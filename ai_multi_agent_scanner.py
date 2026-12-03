@@ -3349,6 +3349,144 @@ def _extended_move_warning(impulse):
     return {"Extended Move Warning": "NOT EXTENDED", "Extended Move Reason": "No extension threshold triggered."}
 
 
+
+
+def _fib_ema_reversal_check(frames, tolerance_pct=0.35, lookback=50):
+    """
+    Additive 5M Fibonacci + EMA reversal check.
+    Uses completed candles only. A touch alone is never a trade signal.
+    """
+    empty = {
+        "Fib Swing High": None, "Fib Swing Low": None,
+        "Fib 23.6": None, "Fib 38.2": None, "Fib 50.0": None,
+        "Fib 61.8": None, "Fib 78.6": None, "Fib Nearest Level": "N/A",
+        "Fib Distance %": None, "EMA 9 (5M)": None, "EMA 21 (5M)": None,
+        "EMA 50 (5M)": None, "EMA 9 (15M)": None, "EMA 21 (15M)": None,
+        "EMA 9 (1H)": None, "EMA 21 (1H)": None,
+        "EMA Trend Check": "NO DATA", "Fib EMA Reversal": "WAIT",
+        "Reversal Direction": "NONE", "Reversal Entry": None,
+        "Reversal Stop Loss": None, "Reversal Target": None,
+        "Fib EMA Reversal Reason": "Insufficient completed candle data",
+    }
+    try:
+        f5 = frames.get("5M", pd.DataFrame())
+        if not isinstance(f5, pd.DataFrame) or f5.empty or len(f5) < 55:
+            return empty
+        d = f5.copy().tail(max(lookback, 55)).reset_index(drop=True)
+        for col in ("Open", "High", "Low", "Close"):
+            d[col] = pd.to_numeric(d[col], errors="coerce")
+        d = d.dropna(subset=["Open", "High", "Low", "Close"])
+        if len(d) < 30:
+            return empty
+
+        high = float(d["High"].tail(lookback).max())
+        low = float(d["Low"].tail(lookback).min())
+        close = float(d["Close"].iloc[-1])
+        opn = float(d["Open"].iloc[-1])
+        last_low = float(d["Low"].iloc[-1])
+        last_high = float(d["High"].iloc[-1])
+        span = high - low
+        if not all(np.isfinite(x) for x in (high, low, close, opn)) or span <= 0 or close <= 0:
+            return empty
+
+        # Retracement prices from the latest completed swing range.
+        fibs = {ratio: high - span * ratio for ratio in (0.236, 0.382, 0.500, 0.618, 0.786)}
+        nearest_ratio, nearest_price = min(fibs.items(), key=lambda item: abs(close-item[1]))
+        distance_pct = abs(close-nearest_price) / close * 100.0
+        near_fib = distance_pct <= float(tolerance_pct)
+
+        ema = {}
+        for tf in ("5M", "15M", "1H"):
+            frame = frames.get(tf, pd.DataFrame())
+            if not isinstance(frame, pd.DataFrame) or frame.empty or len(frame) < 21 or "Close" not in frame:
+                continue
+            c = pd.to_numeric(frame["Close"], errors="coerce").dropna()
+            if len(c) < 21:
+                continue
+            ema[tf] = {n: float(c.ewm(span=n, adjust=False).mean().iloc[-1]) for n in (9, 21, 50)}
+        if "5M" not in ema:
+            return empty
+
+        e5 = ema["5M"]
+        e15 = ema.get("15M", {})
+        e1h = ema.get("1H", {})
+        up5 = e5[9] > e5[21] and close > e5[9]
+        down5 = e5[9] < e5[21] and close < e5[9]
+        up15 = bool(e15 and e15[9] > e15[21])
+        down15 = bool(e15 and e15[9] < e15[21])
+        up1h = bool(e1h and e1h[9] > e1h[21])
+        down1h = bool(e1h and e1h[9] < e1h[21])
+
+        # Rejection wick + candle body + EMA structure: avoids treating a simple
+        # Fibonacci touch as a reversal.
+        candle_range = max(last_high-last_low, 1e-9)
+        lower_wick = min(opn, close) - last_low
+        upper_wick = last_high - max(opn, close)
+        bullish_rejection = close > opn and lower_wick / candle_range >= 0.25 and close >= last_low + 0.60*candle_range
+        bearish_rejection = close < opn and upper_wick / candle_range >= 0.25 and close <= last_low + 0.40*candle_range
+
+        # 15M and 1H must not actively oppose the 5M reversal.
+        buy_context = up5 and (not down15) and (not down1h)
+        sell_context = down5 and (not up15) and (not up1h)
+        buy_ok = near_fib and bullish_rejection and buy_context
+        sell_ok = near_fib and bearish_rejection and sell_context
+
+        direction = "NONE"
+        signal = "WAIT"
+        reason = (
+            f"Nearest Fib {nearest_ratio*100:.1f}% at {nearest_price:.2f}; "
+            f"distance {distance_pct:.2f}%; 5M EMA9/21/50 checked; "
+            f"15M alignment={'UP' if up15 else 'DOWN' if down15 else 'MIXED/NO DATA'}, "
+            f"1H alignment={'UP' if up1h else 'DOWN' if down1h else 'MIXED/NO DATA'}."
+        )
+        entry = stop = target = None
+        if buy_ok and not sell_ok:
+            direction, signal = "BUY", "BUY REVERSAL"
+            entry = close
+            stop = min(last_low, nearest_price) - max(span * 0.01, close * 0.001)
+            risk = entry - stop
+            target = entry + 1.5 * risk if risk > 0 else None
+            reason = "BUY: Fibonacci support rejection + bullish 5M EMA structure; " + reason
+        elif sell_ok and not buy_ok:
+            direction, signal = "SELL", "SELL REVERSAL"
+            entry = close
+            stop = max(last_high, nearest_price) + max(span * 0.01, close * 0.001)
+            risk = stop - entry
+            target = entry - 1.5 * risk if risk > 0 else None
+            reason = "SELL: Fibonacci resistance rejection + bearish 5M EMA structure; " + reason
+        else:
+            missing = []
+            if not near_fib: missing.append("price not near Fib support/resistance")
+            if not (bullish_rejection or bearish_rejection): missing.append("no rejection candle")
+            if not (buy_context or sell_context): missing.append("EMA/timeframe alignment not confirmed")
+            reason = "WAIT: " + (", ".join(missing) if missing else "conflicting reversal conditions") + ". " + reason
+
+        return {
+            "Fib Swing High": round(high, 2), "Fib Swing Low": round(low, 2),
+            "Fib 23.6": round(fibs[0.236], 2), "Fib 38.2": round(fibs[0.382], 2),
+            "Fib 50.0": round(fibs[0.500], 2), "Fib 61.8": round(fibs[0.618], 2),
+            "Fib 78.6": round(fibs[0.786], 2),
+            "Fib Nearest Level": f"{nearest_ratio*100:.1f}%",
+            "Fib Distance %": round(distance_pct, 3),
+            "EMA 9 (5M)": round(e5[9], 2), "EMA 21 (5M)": round(e5[21], 2),
+            "EMA 50 (5M)": round(e5[50], 2),
+            "EMA 9 (15M)": round(e15[9], 2) if e15 else None,
+            "EMA 21 (15M)": round(e15[21], 2) if e15 else None,
+            "EMA 9 (1H)": round(e1h[9], 2) if e1h else None,
+            "EMA 21 (1H)": round(e1h[21], 2) if e1h else None,
+            "EMA Trend Check": (
+                "BULLISH" if buy_context else "BEARISH" if sell_context else "MIXED / WAIT"
+            ),
+            "Fib EMA Reversal": signal, "Reversal Direction": direction,
+            "Reversal Entry": round(entry, 2) if entry is not None else None,
+            "Reversal Stop Loss": round(stop, 2) if stop is not None else None,
+            "Reversal Target": round(target, 2) if target is not None else None,
+            "Fib EMA Reversal Reason": reason,
+        }
+    except Exception as exc:
+        return {**empty, "Fib EMA Reversal Reason": f"Calculation error: {str(exc)[:180]}"}
+
+
 def _make_result_row(symbol, yahoo_symbol, payload):
     frames = payload.get("frames", {})
     quality = _data_quality_gate(frames)
@@ -3657,6 +3795,7 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         row["Stop Loss"] = None
         row["Target Price"] = None
 
+    row.update(_fib_ema_reversal_check(frames))
     return row
 
 
@@ -6768,6 +6907,40 @@ def show_ai_multi_agent_scanner(client=None):
             st.info("ప్రస్తుతం AMD / structure-change / confirmed liquidity reversal setup లేదు.")
         st.caption("AMD మరియు structure labels OHLCV ఆధారిత heuristic detections మాత్రమే; institutional orders లేదా reversal guarantee కాదు.")
 
+        st.divider()
+        st.markdown("#### 📐 FIBONACCI + EMA REVERSAL CHECK — BUY / SELL / WAIT")
+        fib_rev = _pass.copy()
+        fib_signal = fib_rev.get("Fib EMA Reversal", pd.Series("WAIT", index=fib_rev.index)).fillna("WAIT").astype(str).str.upper()
+        fib_buy = fib_rev.loc[fib_signal.eq("BUY REVERSAL")].copy()
+        fib_sell = fib_rev.loc[fib_signal.eq("SELL REVERSAL")].copy()
+        f1, f2, f3 = st.columns(3)
+        f1.metric("FIB + EMA BUY", len(fib_buy))
+        f2.metric("FIB + EMA SELL", len(fib_sell))
+        f3.metric("WAIT / NOT CONFIRMED", int((~fib_signal.isin(("BUY REVERSAL", "SELL REVERSAL"))).sum()))
+        fib_cols = [
+            "Symbol", "Last Price", "Fib EMA Reversal", "Reversal Direction",
+            "Reversal Entry", "Reversal Stop Loss", "Reversal Target",
+            "Fib Nearest Level", "Fib Distance %", "Fib 23.6", "Fib 38.2",
+            "Fib 50.0", "Fib 61.8", "Fib 78.6", "EMA 9 (5M)", "EMA 21 (5M)",
+            "EMA 50 (5M)", "EMA 9 (15M)", "EMA 21 (15M)", "EMA 9 (1H)",
+            "EMA 21 (1H)", "EMA Trend Check", "Fib EMA Reversal Reason",
+        ]
+        fib_cols = [c for c in fib_cols if c in fib_rev.columns]
+        fib_actionable = fib_rev.loc[fib_signal.isin(("BUY REVERSAL", "SELL REVERSAL"))].copy()
+        if not fib_actionable.empty:
+            st.dataframe(fib_actionable[fib_cols].head(200), hide_index=True, **_stretch())
+        else:
+            st.info("ప్రస్తుతం Fibonacci level rejection + EMA + multi-timeframe checks అన్నీ pass అయిన BUY/SELL reversal లేదు. WAIT.")
+        with st.expander("All Fibonacci + EMA checks (including WAIT)", expanded=False):
+            st.dataframe(fib_rev[fib_cols].head(300), hide_index=True, **_stretch())
+        st.download_button(
+            "⬇️ Download Fibonacci + EMA Reversal Report (CSV)",
+            fib_rev[fib_cols].to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"fib_ema_reversal_{info.get('file_stamp', datetime.now(IST).strftime('%Y%m%d_%H%M%S'))}.csv",
+            mime="text/csv", key="ma_fib_ema_reversal_csv",
+        )
+        st.caption("Fibonacci swing range uses the latest 50 completed 5M candles. BUY/SELL requires a Fib-level rejection candle, 5M EMA9/21 structure and no opposing 15M/1H EMA trend. This is a technical screening signal, not a guaranteed reversal.")
+
     with summary_tab:
         st.markdown("#### 📋 SCAN SUMMARY — OVERALL STATUS")
         s1, s2, s3, s4, s5 = st.columns(5)
@@ -6820,6 +6993,10 @@ def show_ai_multi_agent_scanner(client=None):
             "Final Chart Stop Loss", "Final Chart Target", "Final Chart Signal Time (IST)",
             "5M", "15M", "1H", "1H→5M Confirmation", "1H→5M Confirm RVOL",
             "Best Stock Score", "Chart Review Reason",
+            "Fib EMA Reversal", "Reversal Direction", "Reversal Entry",
+            "Reversal Stop Loss", "Reversal Target", "Fib Nearest Level",
+            "Fib Distance %", "EMA 9 (5M)", "EMA 21 (5M)", "EMA 50 (5M)",
+            "EMA Trend Check", "Fib EMA Reversal Reason",
         ] if c in result.columns]
         st.markdown("**Confirmed Final Report**")
         if not _confirmed_chart.empty:
