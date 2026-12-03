@@ -6903,9 +6903,15 @@ def show_ai_multi_agent_scanner(client=None):
     _scan_stamp = info.get("completed_at") or datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     result["Scan Time (IST)"] = _scan_stamp
     # FINAL PROMOTION GATE — Stage 2 is the sole source of Final BUY / SELL.
-    # Preserve the original Stage-1 result in separate columns for auditability.
-    result["Stage 1 Final Signal"] = result.get("Final Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str)
-    result["Stage 1 Action Signal"] = result.get("Action Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str)
+    # Stage 1 must show the original pre-1H/5M-gate agent / big-move result,
+    # not the already restricted Final Signal. The detailed liquidity fields
+    # (1H→5M Signal / Confirmation / sweep columns) remain alongside it.
+    result["Stage 1 Final Signal"] = result.get(
+        "Legacy Final Signal", result.get("Final Signal", pd.Series("WAIT", index=result.index))
+    ).fillna("WAIT").astype(str)
+    result["Stage 1 Action Signal"] = result.get(
+        "Legacy Action Signal", result.get("Action Signal", pd.Series("WAIT", index=result.index))
+    ).fillna("WAIT").astype(str)
 
     def _second_stage_report_gate(row):
         candidate = str(row.get("Second Stage Candidate", "NO") or "NO").strip().upper() == "YES"
