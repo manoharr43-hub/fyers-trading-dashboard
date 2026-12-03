@@ -3487,6 +3487,126 @@ def _fib_ema_reversal_check(frames, tolerance_pct=0.35, lookback=50):
         return {**empty, "Fib EMA Reversal Reason": f"Calculation error: {str(exc)[:180]}"}
 
 
+
+def _is_second_stage_candidate(row):
+    """Only Stage-1 Big-Move / liquidity candidates enter Stage-2 chart checks."""
+    adv = str(row.get("Advanced Big Move", "") or "").strip().upper()
+    adv_statuses = {
+        "PRE-BIG WATCH", "BREAKOUT DETECTED", "BREAKDOWN DETECTED",
+        "RETEST WAITING", "BUY CONFIRMED", "SELL CONFIRMED",
+        "RETEST HELD — 15M WAIT", "RETEST REJECTED — 15M WAIT",
+        "FALSE BREAKOUT RISK", "WAIT — SESSION WARM-UP",
+    }
+    pre = str(row.get("PRE-BIG Status", "") or "").strip().upper()
+    pre_statuses = {
+        "PRE-BIG BULLISH WATCH", "PRE-BIG BEARISH WATCH",
+        "BULLISH BREAKOUT CONFIRMED", "BEARISH BREAKDOWN CONFIRMED",
+    }
+    amd = str(row.get("AMD Stage", "") or "").strip().upper()
+    confirmation = str(row.get("1H→5M Confirmation", "") or "").strip().upper()
+    early_signal = str(row.get("1H→5M Early Signal", "") or "").strip().upper()
+    sweep = (
+        str(row.get("Upside Sweep", "NO") or "NO").upper() == "YES"
+        or str(row.get("Downside Sweep", "NO") or "NO").upper() == "YES"
+    )
+    big_score = _safe_num(row.get("Big Move Score"), 0.0)
+    pre_score = _safe_num(row.get("PRE-BIG Score"), 0.0)
+    directional_big = (
+        adv in adv_statuses and str(row.get("Big Move Direction", "WAIT")).upper() in ("UP", "DOWN")
+        and big_score >= 55
+    )
+    directional_pre = pre in pre_statuses and pre_score >= 55
+    amd_candidate = amd not in ("", "NONE", "NO AMD SETUP", "NO DATA", "NAN")
+    liquidity_candidate = confirmation == "CONFIRMED" or early_signal in ("BUY", "SELL", "BUY WATCH", "SELL WATCH") or sweep
+    return bool(directional_big or directional_pre or amd_candidate or liquidity_candidate)
+
+
+def _volume_profile_confirmation(frames, bins=24, value_area_pct=0.70):
+    """Approximate OHLCV volume-at-price profile from completed 5M candles.
+
+    Yahoo OHLCV has no exchange tick-by-tick volume-at-price. Each candle's
+    volume is allocated to the price bin containing its typical price.
+    """
+    empty = {
+        "VP POC": None, "VP VAH": None, "VP VAL": None,
+        "VP Last Price": None, "VP Distance to POC %": None,
+        "Volume Profile Check": "NO DATA", "VP Method": "APPROXIMATE 5M OHLCV BINS",
+        "VP Reason": "Insufficient completed 5M OHLCV candles",
+    }
+    try:
+        frame = frames.get("5M", pd.DataFrame())
+        required = {"High", "Low", "Close", "Volume"}
+        if not isinstance(frame, pd.DataFrame) or frame.empty or not required.issubset(frame.columns):
+            return empty
+        d = frame.tail(50).copy()
+        for col in required:
+            d[col] = pd.to_numeric(d[col], errors="coerce")
+        d = d.dropna(subset=list(required))
+        d = d[(d["Volume"] > 0) & (d["High"] >= d["Low"])]
+        if len(d) < 20:
+            return empty
+        lo = float(d["Low"].min())
+        hi = float(d["High"].max())
+        last = float(d["Close"].iloc[-1])
+        if not np.isfinite(lo + hi + last) or hi <= lo or last <= 0:
+            return empty
+        edges = np.linspace(lo, hi, int(max(8, bins)) + 1)
+        hist = np.zeros(len(edges) - 1, dtype=float)
+        typical = (d["High"] + d["Low"] + d["Close"]) / 3.0
+        indices = np.clip(np.digitize(typical.to_numpy(), edges) - 1, 0, len(hist) - 1)
+        for idx, volume in zip(indices, d["Volume"].to_numpy(dtype=float)):
+            hist[int(idx)] += max(0.0, float(volume))
+        total = float(hist.sum())
+        if total <= 0:
+            return empty
+        poc_idx = int(np.argmax(hist))
+        left = right = poc_idx
+        accumulated = float(hist[poc_idx])
+        target = total * float(value_area_pct)
+        while accumulated < target and (left > 0 or right < len(hist) - 1):
+            left_vol = hist[left - 1] if left > 0 else -1.0
+            right_vol = hist[right + 1] if right < len(hist) - 1 else -1.0
+            if right_vol > left_vol:
+                right += 1
+                accumulated += float(hist[right])
+            else:
+                left -= 1
+                accumulated += float(hist[left])
+        centers = (edges[:-1] + edges[1:]) / 2.0
+        poc = float(centers[poc_idx])
+        val = float(edges[left])
+        vah = float(edges[right + 1])
+        distance = (last / poc - 1.0) * 100.0 if poc > 0 else np.nan
+        deadband = max(0.05, (hi - lo) / max(last, 1e-9) * 100.0 / len(hist) * 0.5)
+        if last > poc * (1.0 + deadband / 100.0):
+            check = "BULLISH"
+            reason = "5M close is above approximate volume POC."
+        elif last < poc * (1.0 - deadband / 100.0):
+            check = "BEARISH"
+            reason = "5M close is below approximate volume POC."
+        else:
+            check = "NEUTRAL"
+            reason = "5M close is near approximate volume POC; no directional VP confirmation."
+        return {
+            "VP POC": round(poc, 2), "VP VAH": round(vah, 2), "VP VAL": round(val, 2),
+            "VP Last Price": round(last, 2),
+            "VP Distance to POC %": round(float(distance), 3) if np.isfinite(distance) else None,
+            "Volume Profile Check": check, "VP Method": "APPROXIMATE 5M OHLCV BINS",
+            "VP Reason": reason,
+        }
+    except Exception as exc:
+        return {**empty, "VP Reason": f"VP calculation error: {str(exc)[:160]}"}
+
+
+def _second_stage_empty_fields():
+    return {
+        "Second Stage Candidate": "NO", "VP POC": None, "VP VAH": None,
+        "VP VAL": None, "VP Last Price": None, "VP Distance to POC %": None,
+        "Volume Profile Check": "NOT RUN", "VP Method": "APPROXIMATE 5M OHLCV BINS",
+        "VP Reason": "Not a Stage-1 Big-Move / liquidity candidate",
+    }
+
+
 def _make_result_row(symbol, yahoo_symbol, payload):
     frames = payload.get("frames", {})
     quality = _data_quality_gate(frames)
@@ -3795,7 +3915,24 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         row["Stop Loss"] = None
         row["Target Price"] = None
 
-    row.update(_fib_ema_reversal_check(frames))
+    # Stage 2 runs only for stocks already shortlisted by Stage 1 Big-Move / liquidity logic.
+    if _is_second_stage_candidate(row):
+        row["Second Stage Candidate"] = "YES"
+        row.update(_fib_ema_reversal_check(frames))
+        row.update(_volume_profile_confirmation(frames))
+    else:
+        row.update(_second_stage_empty_fields())
+        row.update({
+            "Fib Swing High": None, "Fib Swing Low": None, "Fib 23.6": None,
+            "Fib 38.2": None, "Fib 50.0": None, "Fib 61.8": None, "Fib 78.6": None,
+            "Fib Nearest Level": "N/A", "Fib Distance %": None,
+            "EMA 9 (5M)": None, "EMA 21 (5M)": None, "EMA 50 (5M)": None,
+            "EMA 9 (15M)": None, "EMA 21 (15M)": None, "EMA 9 (1H)": None,
+            "EMA 21 (1H)": None, "EMA Trend Check": "NOT RUN",
+            "Fib EMA Reversal": "WAIT", "Reversal Direction": "NONE",
+            "Reversal Entry": None, "Reversal Stop Loss": None, "Reversal Target": None,
+            "Fib EMA Reversal Reason": "Stage 2 skipped: not selected by Stage 1 candidate filter.",
+        })
     return row
 
 
@@ -7016,6 +7153,42 @@ def show_ai_multi_agent_scanner(client=None):
     for _col in _post_scan_audit.columns:
         result[_col] = _post_scan_audit[_col]
 
+    # Final Stage-2 gate: Stage-1 candidate + Fib + EMA + approximate Volume Profile.
+    def _second_stage_report_gate(row):
+        candidate = str(row.get("Second Stage Candidate", "NO") or "NO").upper() == "YES"
+        quality = str(row.get("Data Quality", "FAIL") or "FAIL").upper() == "PASS"
+        fib_signal = str(row.get("Fib EMA Reversal", "WAIT") or "WAIT").upper()
+        ema = str(row.get("EMA Trend Check", "") or "").upper()
+        vp = str(row.get("Volume Profile Check", "NOT RUN") or "NOT RUN").upper()
+        direction = "BUY" if fib_signal == "BUY REVERSAL" else "SELL" if fib_signal == "SELL REVERSAL" else "WAIT"
+        vp_ok = (direction == "BUY" and vp == "BULLISH") or (direction == "SELL" and vp == "BEARISH")
+        ema_ok = (direction == "BUY" and ema == "BULLISH") or (direction == "SELL" and ema == "BEARISH")
+        fib_distance = pd.to_numeric(pd.Series([row.get("Fib Distance %")]), errors="coerce").iloc[0]
+        fib_ok = np.isfinite(fib_distance) and float(fib_distance) <= 0.35
+        if not candidate:
+            signal, status, reason = "WAIT", "FILTERED OUT — NOT STAGE-1 CANDIDATE", "Stage 2 was not run because this stock did not qualify in the Big-Move / liquidity shortlist."
+        elif not quality:
+            signal, status, reason = "WAIT", "DATA QUALITY FAIL", "Stage 2 rejected: Data Quality gate did not pass."
+        elif direction in ("BUY", "SELL") and fib_ok and ema_ok and vp_ok:
+            signal, status = direction, "ALL CHECKS PASSED"
+            reason = f"{direction}: Fibonacci proximity + EMA trend + Volume Profile {vp} all agree."
+        else:
+            signal, status = "WAIT", "CONFIRMATION INCOMPLETE"
+            failed = []
+            if direction not in ("BUY", "SELL"): failed.append("Fib rejection not confirmed")
+            if not fib_ok: failed.append("price not within 0.35% of nearest Fib level")
+            if not ema_ok: failed.append("EMA trend not aligned")
+            if not vp_ok: failed.append(f"VP not aligned ({vp})")
+            reason = "; ".join(failed) or "All checks did not align."
+        return pd.Series({
+            "Second Stage Signal": signal, "Second Stage Status": status,
+            "Second Stage Direction": direction, "Second Stage Reason": reason,
+        })
+
+    _second_stage_report = result.apply(_second_stage_report_gate, axis=1)
+    for _col in _second_stage_report.columns:
+        result[_col] = _second_stage_report[_col]
+
     st.session_state["multi_agent_results"] = result
     # Refresh the full CSV after the additive chart-review columns are attached.
     try:
@@ -7055,6 +7228,44 @@ def show_ai_multi_agent_scanner(client=None):
             file_name=f"post_scan_fib_ema_{info.get('file_stamp', datetime.now(IST).strftime('%Y%m%d_%H%M%S'))}.csv",
             mime="text/csv", key="ma_post_scan_fib_ema_csv",
         )
+        st.markdown("#### 🧭 STAGE 2 — FIBONACCI + EMA + VOLUME PROFILE FINAL FILTER")
+        st.caption("Stage 2 is calculated only for Stage-1 Big-Move / liquidity candidates. VP is an approximate 5M OHLCV volume-at-price profile, not exchange tick-level market depth. Only all-checks-pass rows are promoted; all others remain WAIT / Filtered Out.")
+        _s2 = result.get("Second Stage Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").astype(str).str.upper()
+        _s2_buy = result.loc[_s2.eq("BUY")].copy()
+        _s2_sell = result.loc[_s2.eq("SELL")].copy()
+        _s2_candidate = result.get("Second Stage Candidate", pd.Series("NO", index=result.index)).eq("YES")
+        _s2_wait = int((_s2_candidate & _s2.eq("WAIT")).sum())
+        _s2_filtered = int((~_s2_candidate).sum())
+        _s2m1, _s2m2, _s2m3, _s2m4 = st.columns(4)
+        _s2m1.metric("STAGE-2 BUY", len(_s2_buy))
+        _s2m2.metric("STAGE-2 SELL", len(_s2_sell))
+        _s2m3.metric("CANDIDATE WAIT", _s2_wait)
+        _s2m4.metric("FILTERED OUT", _s2_filtered)
+        _s2_cols = [c for c in [
+            "Symbol", "Last Price", "Second Stage Candidate", "Second Stage Signal",
+            "Second Stage Status", "Second Stage Direction", "Fib EMA Reversal",
+            "Fib Nearest Level", "Fib Distance %", "EMA Trend Check",
+            "Volume Profile Check", "VP POC", "VP VAH", "VP VAL",
+            "VP Distance to POC %", "VP Method", "Second Stage Reason", "VP Reason",
+        ] if c in result.columns]
+        _s2_pass = result.loc[_s2.isin(("BUY", "SELL"))].copy()
+        if not _s2_pass.empty:
+            st.dataframe(_s2_pass[_s2_cols].head(200), hide_index=True, **_stretch())
+        else:
+            st.info("ప్రస్తుతం Fibonacci + EMA + Volume Profile మూడు checks ఒకే directionలో pass అయిన BUY / SELL stock లేదు. WAIT / Filtered Out చూపించడం correct.")
+        with st.expander("Stage-1 candidates — WAIT / rejected confirmation details", expanded=False):
+            _s2_rejected = result.loc[_s2_candidate & _s2.eq("WAIT")]
+            if not _s2_rejected.empty:
+                st.dataframe(_s2_rejected[_s2_cols].head(300), hide_index=True, **_stretch())
+            else:
+                st.caption("No Stage-1 candidates are waiting for Stage-2 confirmation.")
+        st.download_button(
+            "⬇️ Download Stage-2 Final Report (CSV)",
+            result[_s2_cols].to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"stage2_fib_ema_vp_{info.get('file_stamp', datetime.now(IST).strftime('%Y%m%d_%H%M%S'))}.csv",
+            mime="text/csv", key="ma_stage2_final_csv",
+        )
+
         _confirmed_chart = result[result["Final Chart Decision"].isin(["CONFIRMED BUY", "CONFIRMED SELL"])].copy()
         _watch_chart = result[result["Final Chart Decision"].eq("WAIT")].copy()
         _chart_no_data = result[result["Final Chart Decision"].eq("NO DATA")].copy()
