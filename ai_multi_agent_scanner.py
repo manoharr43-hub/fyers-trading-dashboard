@@ -1,4 +1,5 @@
 # V18 FULL AUDIT PATCH — generated from user-provided 7,287-line source.
+# Follow-up patches 1–4: relaxed Common Gate, nearest swing liquidity, extra holiday loader, time-slot RVOL.
 # Changes are additive/surgical: strict Final Signal remains confirmed-entry-only;
 # PRE-BIG WATCH is represented separately; 1H EMA200 history is warmed; WAIT
 # diagnostic text no longer creates misleading BUY/SELL row styling.
@@ -67,6 +68,23 @@ NSE_HOLIDAYS = {
     "2026-05-28", "2026-06-26", "2026-09-14", "2026-10-02",
     "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25",
 }
+
+def _load_extra_holidays():
+    """Load extra NSE holidays from sibling nse_holidays.json and NSE_EXTRA_HOLIDAYS env."""
+    extra = set()
+    try:
+        path = Path(__file__).with_name("nse_holidays.json")
+        if path.exists():
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload, list):
+                extra |= {str(x).strip() for x in payload if str(x).strip()}
+    except Exception:
+        pass
+    env = os.getenv("NSE_EXTRA_HOLIDAYS", "")
+    extra |= {x.strip() for x in env.split(",") if x.strip()}
+    return extra
+
+NSE_HOLIDAYS |= _load_extra_holidays()
 
 INDEX_NAMES = {
     "NIFTY", "NIFTY50", "BANKNIFTY", "NIFTYBANK", "FINNIFTY",
@@ -1233,6 +1251,25 @@ def _safe_num(value, default=0.0):
         return default
 
 
+def _slot_volume_baseline(df, fallback, min_obs=5, max_days=10):
+    """Average prior-session volume at the same clock slot; fall back to rolling average."""
+    try:
+        if df is None or df.empty or not {"Time", "Volume"}.issubset(df.columns):
+            return fallback
+        times = pd.to_datetime(df["Time"], errors="coerce")
+        latest = times.iloc[-1]
+        if pd.isna(latest):
+            return fallback
+        mask = ((times.dt.hour == latest.hour) & (times.dt.minute == latest.minute)
+                & (times.dt.date < latest.date()))
+        vols = pd.to_numeric(df.loc[mask, "Volume"], errors="coerce").dropna().tail(max_days)
+        if len(vols) >= min_obs and float(vols.mean()) > 0:
+            return float(vols.mean())
+    except Exception:
+        pass
+    return fallback
+
+
 def _rsi(close, period=14):
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
@@ -1289,16 +1326,20 @@ def _liquidity_levels_and_sweeps(df, lookback=30, timeframe_minutes=15):
             swing_highs.append((i, highs[i]))
         if lows[i] <= lows[i-1] and lows[i] < lows[i+1]:
             swing_lows.append((i, lows[i]))
-    if swing_highs:
+    above = [x for x in swing_highs if x[1] > close_prev]
+    below = [x for x in swing_lows if x[1] < close_prev]
+    if above:
+        buy_idx, buy_liq = min(above, key=lambda item: item[1])      # nearest swing high above price
+    elif swing_highs:
         buy_idx, buy_liq = max(swing_highs, key=lambda item: item[1])
     else:
-        buy_idx = int(np.argmax(highs))
-        buy_liq = float(highs[buy_idx])
-    if swing_lows:
+        buy_idx = int(np.argmax(highs)); buy_liq = float(highs[buy_idx])
+    if below:
+        sell_idx, sell_liq = max(below, key=lambda item: item[1])    # nearest swing low below price
+    elif swing_lows:
         sell_idx, sell_liq = min(swing_lows, key=lambda item: item[1])
     else:
-        sell_idx = int(np.argmin(lows))
-        sell_liq = float(lows[sell_idx])
+        sell_idx = int(np.argmin(lows)); sell_liq = float(lows[sell_idx])
     eq_tol = max(abs(close_prev) * 0.0015, 1e-9)
     equal_high = any(abs(a[1]-b[1]) <= eq_tol for i, a in enumerate(swing_highs) for b in swing_highs[i+1:])
     equal_low = any(abs(a[1]-b[1]) <= eq_tol for i, a in enumerate(swing_lows) for b in swing_lows[i+1:])
@@ -1307,6 +1348,8 @@ def _liquidity_levels_and_sweeps(df, lookback=30, timeframe_minutes=15):
     span = max(high-low, 1e-9)
     upper_wick, lower_wick = high-max(opn, close_now), min(opn, close_now)-low
     vol_avg = _safe_num(prior["Volume"].tail(20).mean(), 0.0)
+    # Use full cached history so same-time slots from prior sessions are available.
+    vol_avg = _slot_volume_baseline(df, vol_avg)
     rvol = _safe_num(last["Volume"] / vol_avg, 0.0) if vol_avg > 0 else 0.0
     candle_volume = _safe_num(last["Volume"], 0.0)
     candle_direction = "BUY" if close_now > opn else "SELL" if close_now < opn else "NEUTRAL"
@@ -2979,6 +3022,7 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
             out["1H→5M Reason"] = "Invalid OHLCV in latest completed 5M candles"
             return out
         avg_vol = _safe_num(f5["Volume"].iloc[-21:-1].mean(), 0.0)
+        avg_vol = _slot_volume_baseline(f5, avg_vol)
         rvol = float(cur["Volume"] / avg_vol) if avg_vol > 0 else 0.0
         out["1H→5M Confirm RVOL"] = round(rvol, 2)
         out["1H→5M Confirm Open"] = round(float(cur["Open"]), 2)
@@ -3411,6 +3455,9 @@ def _common_indicator_engine(frames):
     bull_1h = c1.iloc[-1] > e1[50].iloc[-1] and e1[50].iloc[-1] > e1[200].iloc[-1] and e1[9].iloc[-1] > e1[21].iloc[-1]
     bear_1h = c1.iloc[-1] < e1[50].iloc[-1] and e1[50].iloc[-1] < e1[200].iloc[-1] and e1[9].iloc[-1] < e1[21].iloc[-1]
     out["1H Common Trend"] = "BULLISH" if bull_1h else "BEARISH" if bear_1h else "MIXED"
+    # Relaxed directional gate: a mixed 1H trend is allowed; only the opposite trend blocks.
+    ok_buy_1h = not bear_1h
+    ok_sell_1h = not bull_1h
 
     # 15M directional structure: last five-bar swing window vs preceding five-bar window.
     m15 = data["15M"]
@@ -3424,12 +3471,16 @@ def _common_indicator_engine(frames):
     lh = float(recent15["High"].max()) < float(prev15["High"].max())
     ll = float(recent15["Low"].min()) < float(prev15["Low"].min())
     bull_structure, bear_structure = hh and hl, lh and ll
+    ok_buy_struct = not bear_structure    # LH + LL కాకపోతే చాలు
+    ok_sell_struct = not bull_structure   # HH + HL కాకపోతే చాలు
     c15 = m15["Close"].astype(float)
     e15_9, e15_21, e15_50 = ema(c15, 9), ema(c15, 21), ema(c15, 50)
     bull_15m = c15.iloc[-1] > e15_50.iloc[-1] and e15_9.iloc[-1] > e15_21.iloc[-1] > e15_50.iloc[-1]
     bear_15m = c15.iloc[-1] < e15_50.iloc[-1] and e15_9.iloc[-1] < e15_21.iloc[-1] < e15_50.iloc[-1]
     out["15M Common Structure"] = "HH + HL" if bull_structure else "LH + LL" if bear_structure else "MIXED"
     out["15M Common Trend"] = "BULLISH" if bull_15m else "BEARISH" if bear_15m else "MIXED"
+    ok_buy_15m = not bear_15m
+    ok_sell_15m = not bull_15m
 
     # 5M entry trigger: EMA stack, RSI, ATR, volume and a sweep/reclaim or sweep/rejection.
     m5 = data["5M"]
@@ -3443,14 +3494,16 @@ def _common_indicator_engine(frames):
         out["Common Gate Reason"] = "5M EMA200 warm-up: need at least 200 completed 5M candles"
         out["Common Failed Checks"] = out["Common Gate Reason"]
         return out
-    bull_ema = e5[9].iloc[-1] > e5[21].iloc[-1] and c5.iloc[-1] > e5[50].iloc[-1] and e5[50].iloc[-1] > e5[200].iloc[-1]
-    bear_ema = e5[9].iloc[-1] < e5[21].iloc[-1] and c5.iloc[-1] < e5[50].iloc[-1] and e5[50].iloc[-1] < e5[200].iloc[-1]
+    bull_ema = e5[9].iloc[-1] > e5[21].iloc[-1] and c5.iloc[-1] > e5[21].iloc[-1]
+    bear_ema = e5[9].iloc[-1] < e5[21].iloc[-1] and c5.iloc[-1] < e5[21].iloc[-1]
     out["5M EMA Alignment"] = "BULLISH PASS" if bull_ema else "BEARISH PASS" if bear_ema else "MIXED / FAIL"
 
     rsi5 = _rsi(c5)
     rsi_now = float(rsi5.iloc[-1]) if pd.notna(rsi5.iloc[-1]) else float("nan")
     prev_vol_avg = v5.shift(1).rolling(20, min_periods=20).mean().iloc[-1]
     vol_avg = float(prev_vol_avg) if pd.notna(prev_vol_avg) else float("nan")
+    if np.isfinite(vol_avg):
+        vol_avg = _slot_volume_baseline(m5, vol_avg)
     rvol = float(v5.iloc[-1] / vol_avg) if vol_avg and np.isfinite(vol_avg) and vol_avg > 0 else float("nan")
     prev_close = c5.shift(1)
     tr = pd.concat([(h5-l5), (h5-prev_close).abs(), (l5-prev_close).abs()], axis=1).max(axis=1)
@@ -3488,26 +3541,28 @@ def _common_indicator_engine(frames):
     )
 
     # Provisional watch: all trend/momentum/volume filters align, but the sweep trigger is still pending.
-    base_buy = bull_1h and bull_15m and bull_structure and bull_ema and np.isfinite(rsi_now) and 50 < rsi_now <= 72 and np.isfinite(rvol) and rvol > 1.0
-    base_sell = bear_1h and bear_15m and bear_structure and bear_ema and np.isfinite(rsi_now) and 28 <= rsi_now < 50 and np.isfinite(rvol) and rvol > 1.0
+    base_buy = ok_buy_1h and ok_buy_15m and ok_buy_struct and bull_ema and np.isfinite(rsi_now) and 45 < rsi_now <= 72 and np.isfinite(rvol) and rvol > 1.0
+    base_sell = ok_sell_1h and ok_sell_15m and ok_sell_struct and bear_ema and np.isfinite(rsi_now) and 28 <= rsi_now < 55 and np.isfinite(rvol) and rvol > 1.0
     out["Common Buy Watch"] = "BUY WATCH — SWEEP PENDING" if base_buy and not bull_sweep else "NO"
     out["Common Sell Watch"] = "SELL WATCH — SWEEP PENDING" if base_sell and not bear_sweep else "NO"
 
     buy_checks = {
-        "1H bullish trend": bull_1h,
-        "15M HH + HL structure": bull_structure,
-        "5M EMA 9 > 21; price > EMA50; EMA50 > EMA200": bull_ema,
+        "1H trend not bearish": ok_buy_1h,
+        "15M structure not LH+LL": ok_buy_struct,
+        "15M trend not bearish": ok_buy_15m,
+        "5M EMA9 > EMA21; price > EMA21": bull_ema,
         "5M sell-side liquidity sweep + reclaim": bull_sweep,
-        "RSI 14 between 50 and 72": np.isfinite(rsi_now) and 50 < rsi_now <= 72,
+        "RSI 14 between 45 and 72": np.isfinite(rsi_now) and 45 < rsi_now <= 72,
         "Volume above prior 20-bar SMA": np.isfinite(rvol) and rvol > 1.0,
         "ATR 14 available": np.isfinite(atr_now) and atr_now > 0,
     }
     sell_checks = {
-        "1H bearish trend": bear_1h,
-        "15M LH + LL structure": bear_structure,
-        "5M EMA 9 < 21; price < EMA50; EMA50 < EMA200": bear_ema,
+        "1H trend not bullish": ok_sell_1h,
+        "15M structure not HH+HL": ok_sell_struct,
+        "15M trend not bullish": ok_sell_15m,
+        "5M EMA9 < EMA21; price < EMA21": bear_ema,
         "5M buy-side liquidity sweep + rejection": bear_sweep,
-        "RSI 14 between 28 and 50": np.isfinite(rsi_now) and 28 <= rsi_now < 50,
+        "RSI 14 between 28 and 55": np.isfinite(rsi_now) and 28 <= rsi_now < 55,
         "Volume above prior 20-bar SMA": np.isfinite(rvol) and rvol > 1.0,
         "ATR 14 available": np.isfinite(atr_now) and atr_now > 0,
     }
