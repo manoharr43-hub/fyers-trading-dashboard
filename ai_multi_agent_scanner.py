@@ -1,3 +1,7 @@
+# V18 FULL AUDIT PATCH — generated from user-provided 7,287-line source.
+# Changes are additive/surgical: strict Final Signal remains confirmed-entry-only;
+# PRE-BIG WATCH is represented separately; 1H EMA200 history is warmed; WAIT
+# diagnostic text no longer creates misleading BUY/SELL row styling.
 """
 AI Multi-Agent Scanner for NSE AI PRO V18 — ADVANCED BIG MOVEMENT
 Yahoo Finance batch edition — advanced movement + false-breakout audit + Live Dashboard.
@@ -969,12 +973,24 @@ def _show_blink_score_table(df, score_col="Best Stock Score", threshold=80, heig
 
     def _style_rows(row):
         score = pd.to_numeric(pd.Series([row.get(score_col)]), errors="coerce").iloc[0] if score_col in row.index else float("nan")
-        direction_text = " ".join(str(row.get(c, "")) for c in direction_cols).upper()
+        # Inspect each column's leading label only. WAIT — reason text may contain
+        # BUY/SELL words (e.g. failed checks), which must not colour the row as directional.
+        labels = [str(row.get(c, "") or "").strip().upper() for c in direction_cols]
         high_score = pd.notna(score) and float(score) >= float(threshold)
-
-        is_buy = bool(re.search(r"\b(BUY|BULL|UP)\b", direction_text)) and "SWEEP UP" not in direction_text
-        is_sell = (bool(re.search(r"\b(SELL|BEAR|DOWN|BREAKDOWN)\b", direction_text))
-                   or "SWEEP UP" in direction_text)
+        is_buy = any(
+            re.match(r"^(BUY(?:\s+CONFIRMED)?|PRE-BIG BUY|BULLISH|UP(?:\b|\s))", x)
+            for x in labels
+        )
+        is_sell = any(
+            re.match(r"^(SELL(?:\s+CONFIRMED)?|PRE-BIG SELL|BEARISH|DOWN(?:\b|\s)|BREAKDOWN)", x)
+            or x.startswith("SWEEP UP")
+            for x in labels
+        )
+        # A neutral WAIT/NO DATA row is not directional even if a descriptive
+        # action field contains opposite-side diagnostic text.
+        leading = [x.split("—", 1)[0].split(":", 1)[0].strip() for x in labels]
+        if all(x.startswith(("WAIT", "NO DATA", "NOT QUALIFIED", "REJECT")) for x in leading if x):
+            is_buy = is_sell = False
 
         if is_sell and high_score:
             style = "background-color: #991b1b; color: #ffffff; font-weight: 700;"
@@ -3774,6 +3790,22 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         })
     row.update(common_gate)
 
+    # Dedicated non-executable PRE-BIG watch channel. Keep it separate from
+    # Final Signal, which the strict gate below reserves for confirmed entries.
+    _prebig_status = str(row.get("PRE-BIG Status", "") or "").strip().upper()
+    _prebig_direction = str(row.get("PRE-BIG Direction", "") or "").strip().upper()
+    _legacy_prebig = str(row.get("Final Signal", "WAIT") or "WAIT").strip().upper()
+    if _legacy_prebig in ("PRE-BIG BUY", "PRE-BIG SELL"):
+        _early_watch = _legacy_prebig
+    elif _prebig_status == "PRE-BIG BULLISH WATCH":
+        _early_watch = "PRE-BIG BUY"
+    elif _prebig_status == "PRE-BIG BEARISH WATCH":
+        _early_watch = "PRE-BIG SELL"
+    else:
+        _early_watch = "WAIT"
+    row["Early Watch Signal"] = _early_watch
+    row["Early Watch Only"] = "YES" if _early_watch.startswith("PRE-BIG") else "NO"
+
     # ==============================================================
     # STRICT FINAL ENTRY GATE — 1H LIQUIDITY + NEXT COMPLETED 5M BAR
     # PRE-BIG, AI, breakout, AMD and other agents remain informational.
@@ -3946,7 +3978,12 @@ def _scan_batch(batch, period, include_early=True):
             # Do not let one old/missing cache force every symbol to download 30/60 days.
             period_groups = {}
             for ticker in stale_tickers:
-                required_period = _cache_gap_fetch_period(cached[ticker], period)
+                # Common gate uses 1H EMA200. A recently refreshed but legacy
+                # 30d cache is still inadequate; force a long-history backfill.
+                if label == "1H" and len(cached[ticker]) < 200:
+                    required_period = "59d"
+                else:
+                    required_period = _cache_gap_fetch_period(cached[ticker], period)
                 period_groups.setdefault(required_period, []).append(ticker)
             for required_period, group_tickers in period_groups.items():
                 group_frames, group_errors = _fetch_interval(group_tickers, interval, minutes, required_period)
@@ -4037,6 +4074,10 @@ def _best_stock_analyst(row):
     and OHLCV volume/structure confirmation.
     """
     signal = str(row.get("Final Signal", "NO DATA")).upper()
+    if signal == "WAIT":
+        watch_signal = str(row.get("Early Watch Signal", "WAIT") or "WAIT").upper()
+        if watch_signal in ("PRE-BIG BUY", "PRE-BIG SELL"):
+            signal = watch_signal
     if signal in ("BUY", "PRE-BIG BUY"):
         side, expected = "BUY", "BUY"
     elif signal in ("SELL", "PRE-BIG SELL"):
@@ -4311,7 +4352,7 @@ def _scan_job_worker(job_id):
     config = job["config"]
     symbols = [(str(x[0]), str(x[1])) for x in config.get("symbols", [])]
     batch_size = max(10, min(int(config.get("batch_size", 50)), 100))
-    period = str(config.get("period", "30d"))
+    period = str(config.get("period", "59d"))
     include_early = bool(config.get("include_early", False))
     try:
         with _memory_connect() as conn:
@@ -5293,7 +5334,7 @@ def _capture_signal_events(result, reference_time=None):
     if not isinstance(result, pd.DataFrame) or result.empty:
         return 0
     now_text = datetime.now(IST).isoformat(timespec="seconds")
-    actionable = {"BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL"}
+    actionable = {"BUY", "SELL"}
     rows = []
     early_watch_rows = []
     for _, row in result.iterrows():
@@ -6284,7 +6325,7 @@ def show_ai_multi_agent_scanner(client=None):
 
     a, b, c = st.columns(3)
     with a:
-        period = st.selectbox("Yahoo history", ["59d", "30d"], index=0, key="ma_period_v18")
+        period = st.selectbox("Yahoo history (1H EMA200 warm-up)", ["59d"], index=0, key="ma_period_v18")
     with b:
         news_enabled = st.checkbox("News Intelligence (shortlist only — slower)", value=False, key="ma_news_enabled")
     with c:
@@ -6523,9 +6564,12 @@ def show_ai_multi_agent_scanner(client=None):
                 if news_enabled else "News disabled"
             )
         elif news_enabled:
-            candidates = result[result["Final Signal"].isin(
-                ["BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL"]
-            )].head(news_limit)
+            _news_signal = result.get("Final Signal", pd.Series("WAIT", index=result.index)).astype(str)
+            _news_watch = result.get("Early Watch Signal", pd.Series("WAIT", index=result.index)).astype(str)
+            candidates = result[
+                _news_signal.isin(["BUY", "SELL"]) |
+                _news_watch.isin(["PRE-BIG BUY", "PRE-BIG SELL"])
+            ].head(news_limit)
             news_map = {}
             if len(candidates):
                 news_bar = st.progress(0.0)
@@ -6796,13 +6840,15 @@ def show_ai_multi_agent_scanner(client=None):
         key="ma_simple_report_filter_v1",
     )
     quick_view = result.copy()
-    if quick_filter != "ALL":
+    if quick_filter in ("PRE-BIG BUY", "PRE-BIG SELL"):
+        quick_view = quick_view[quick_view.get("Early Watch Signal", pd.Series("WAIT", index=quick_view.index)).astype(str) == quick_filter]
+    elif quick_filter != "ALL":
         quick_view = quick_view[quick_view["Final Signal"].astype(str) == quick_filter]
     quick_sort_cols = [c for c in ("Best Stock Score", "Confirmation Strength %") if c in quick_view.columns]
     if quick_sort_cols:
         quick_view = quick_view.sort_values(quick_sort_cols, ascending=[False] * len(quick_sort_cols))
     quick_cols = [c for c in [
-        "Symbol", "Universe", "Final Signal", "Direction Movement",
+        "Symbol", "Universe", "Final Signal", "Early Watch Signal", "Early Watch Only", "Direction Movement",
         "Primary Direction Confirmation", "Best Stock Score", "Last Price", "Entry Price",
         "Stop Loss", "Big Move V2 Direction", "Big Move V2 Score",
         "Liquidity State", "Upside Sweep", "Downside Sweep",
@@ -7117,9 +7163,14 @@ def show_ai_multi_agent_scanner(client=None):
         coverage_cols[4].metric("20M data", int((result["20M Status"] != "NO DATA").sum()))
 
         counts = result["Final Signal"].value_counts()
+        watch_counts = result.get("Early Watch Signal", pd.Series("WAIT", index=result.index)).value_counts()
         metric_cols = st.columns(6)
-        for col, label in zip(metric_cols, ["BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL", "WAIT", "NO DATA"]):
-            col.metric(label, int(counts.get(label, 0)))
+        metric_cols[0].metric("CONFIRMED BUY", int(counts.get("BUY", 0)))
+        metric_cols[1].metric("CONFIRMED SELL", int(counts.get("SELL", 0)))
+        metric_cols[2].metric("PRE-BIG BUY WATCH", int(watch_counts.get("PRE-BIG BUY", 0)))
+        metric_cols[3].metric("PRE-BIG SELL WATCH", int(watch_counts.get("PRE-BIG SELL", 0)))
+        metric_cols[4].metric("WAIT", int(counts.get("WAIT", 0)))
+        metric_cols[5].metric("NO DATA", int(counts.get("NO DATA", 0)))
 
         filter_col1, filter_col2 = st.columns(2)
         with filter_col1:
@@ -7137,7 +7188,10 @@ def show_ai_multi_agent_scanner(client=None):
                 ],
                 key="ma_early_filter",
             )
-        view = result if signal_filter == "ALL" else result[result["Final Signal"] == signal_filter]
+        if signal_filter in ("PRE-BIG BUY", "PRE-BIG SELL"):
+            view = result[result.get("Early Watch Signal", pd.Series("WAIT", index=result.index)) == signal_filter]
+        else:
+            view = result if signal_filter == "ALL" else result[result["Final Signal"] == signal_filter]
 
         # Liquidity filters use the completed 15M candle as the common reference.
         # Buy-side liquidity is above prior highs; sell-side liquidity is below prior lows.
@@ -7162,7 +7216,7 @@ def show_ai_multi_agent_scanner(client=None):
 
         view = view.sort_values(["20M Pre-Move Score", "Confirmation Strength %"], ascending=[False, False])
         summary_cols = [
-            "Symbol", "Final Signal", "Action Signal", "Breakout Signal", "Multi-TF Breakout", "5M Breakout", "15M Breakout", "1H Breakout", "Breakout Retest", "Breakout Level", "Breakdown Level", "Breakout Reason", "Equal High Liquidity", "Equal Low Liquidity", "Direction Movement", "Signal Time (IST)",
+            "Symbol", "Final Signal", "Early Watch Signal", "Early Watch Only", "Action Signal", "Breakout Signal", "Multi-TF Breakout", "5M Breakout", "15M Breakout", "1H Breakout", "Breakout Retest", "Breakout Level", "Breakdown Level", "Breakout Reason", "Equal High Liquidity", "Equal Low Liquidity", "Direction Movement", "Signal Time (IST)",
             "5M Candle Close (IST)", "15M Candle Close (IST)", "1H Candle Close (IST)",
             "Entry Price", "Stop Loss", "15M ATR",
             "Confirmation Strength %", "Consensus Score",
