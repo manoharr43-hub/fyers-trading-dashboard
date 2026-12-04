@@ -3912,6 +3912,8 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         "5M Candle Close (IST)": candle_close_5m,
         "5M Candle High": _safe_num(frame_5m["High"].iloc[-1], np.nan) if isinstance(frame_5m, pd.DataFrame) and not frame_5m.empty else None,
         "5M Candle Low": _safe_num(frame_5m["Low"].iloc[-1], np.nan) if isinstance(frame_5m, pd.DataFrame) and not frame_5m.empty else None,
+        "5M Candle Open": _safe_num(frame_5m["Open"].iloc[-1], np.nan) if isinstance(frame_5m, pd.DataFrame) and not frame_5m.empty else None,
+        "5M Candle Close": _safe_num(frame_5m["Close"].iloc[-1], np.nan) if isinstance(frame_5m, pd.DataFrame) and not frame_5m.empty else None,
         "15M Candle Close (IST)": candle_close_15m,
         "1H Candle Close (IST)": candle_close_1h,
         "Entry Price": round(entry_price, 2) if entry_price is not None else None,
@@ -5487,13 +5489,37 @@ def _ensure_patch_tables():
                 touch_price REAL NOT NULL,
                 candle_high REAL,
                 candle_low REAL,
+                candle_open REAL,
+                candle_close REAL,
+                candle_direction TEXT,
                 rvol REAL,
                 signal_time_ist TEXT NOT NULL,
                 captured_at_ist TEXT NOT NULL)""")
-            # Migrate databases created by earlier V18 builds without losing history.
+            # Additive migration: keep all existing V18 touch history intact.
             touch_columns = {r[1] for r in conn.execute("PRAGMA table_info(liquidity_touch_events)")}
             if "source_timeframe" not in touch_columns:
                 conn.execute("ALTER TABLE liquidity_touch_events ADD COLUMN source_timeframe TEXT NOT NULL DEFAULT '15M'")
+            for col_name in ("candle_open", "candle_close", "candle_direction"):
+                if col_name not in touch_columns:
+                    conn.execute(f"ALTER TABLE liquidity_touch_events ADD COLUMN {col_name} REAL" if col_name != "candle_direction"
+                                 else "ALTER TABLE liquidity_touch_events ADD COLUMN candle_direction TEXT")
+            conn.execute("""CREATE TABLE IF NOT EXISTS next_5m_breakout_events (
+                event_key TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                source TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                signal_time_ist TEXT NOT NULL,
+                signal_high REAL NOT NULL,
+                signal_low REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'WAIT NEXT 5M',
+                confirm_time_ist TEXT,
+                confirm_high REAL,
+                confirm_low REAL,
+                confirm_close REAL,
+                created_at_ist TEXT NOT NULL,
+                updated_at_ist TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_next5m_status ON next_5m_breakout_events(status, signal_time_ist)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_liquidity_touch_time ON liquidity_touch_events(signal_time_ist)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_big_move_seen ON big_move_events(last_seen_ist)")
         _PATCH_TABLES_READY = True
@@ -5515,6 +5541,61 @@ def _candle_is_recent(value, max_age_min, now=None):
         return False
     age = (now - stamp).total_seconds() / 60.0
     return -2.0 <= age <= float(max_age_min)
+
+
+def _track_next_5m_breakout(symbol, source, direction, candle_time, candle_high,
+                            candle_low, candle_close):
+    """Queue a signal candle, then confirm only its immediately following completed 5M candle.
+
+    UP requires next candle HIGH > signal HIGH and CLOSE > signal HIGH.
+    DOWN requires next candle LOW < signal LOW and CLOSE < signal LOW.
+    A failed next candle expires the setup; later candles cannot revive it.
+    """
+    direction = str(direction or "").strip().upper()
+    stamp = _as_ist_timestamp(candle_time)
+    high = _safe_num(candle_high, np.nan)
+    low = _safe_num(candle_low, np.nan)
+    close = _safe_num(candle_close, np.nan)
+    if (not symbol or direction not in ("UP", "DOWN") or stamp is None
+            or not all(np.isfinite(x) for x in (high, low, close)) or high < low):
+        return
+    stamp_text = stamp.isoformat(timespec="seconds")
+    now_text = datetime.now(IST).isoformat(timespec="seconds")
+    source = str(source or "SIGNAL")[:80]
+    with _memory_connect() as conn:
+        pending = conn.execute("""SELECT event_key,signal_time_ist,signal_high,signal_low,direction
+            FROM next_5m_breakout_events WHERE symbol=? AND source=? AND status='WAIT NEXT 5M'""",
+            (symbol, source)).fetchall()
+        for event_key, signal_time, signal_high, signal_low, signal_dir in pending:
+            signal_stamp = _as_ist_timestamp(signal_time)
+            if signal_stamp is None or stamp <= signal_stamp:
+                continue
+            minutes = (stamp - signal_stamp).total_seconds() / 60.0
+            if minutes < 4.0:
+                continue
+            if minutes > 7.5:
+                conn.execute("UPDATE next_5m_breakout_events SET status='EXPIRED — NEXT 5M MISSED',updated_at_ist=? WHERE event_key=?",
+                             (now_text, event_key))
+                continue
+            sig_hi = _safe_num(signal_high, np.nan)
+            sig_lo = _safe_num(signal_low, np.nan)
+            if str(signal_dir).upper() == "UP":
+                confirmed = high > sig_hi and close > sig_hi
+                new_status = "BUY CONFIRMED" if confirmed else "NOT CONFIRMED — NEXT 5M"
+            else:
+                confirmed = low < sig_lo and close < sig_lo
+                new_status = "SELL CONFIRMED" if confirmed else "NOT CONFIRMED — NEXT 5M"
+            conn.execute("""UPDATE next_5m_breakout_events SET status=?,confirm_time_ist=?,
+                confirm_high=?,confirm_low=?,confirm_close=?,updated_at_ist=? WHERE event_key=?""",
+                (new_status, stamp_text, high, low, close, now_text, event_key))
+        # Insert current signal candle after checking older pending signals, so it cannot
+        # confirm itself on the same candle.
+        event_key = f"{symbol}|{source}|{direction}|{stamp_text}"
+        conn.execute("""INSERT OR IGNORE INTO next_5m_breakout_events
+            (event_key,symbol,source,direction,signal_time_ist,signal_high,signal_low,
+             status,created_at_ist,updated_at_ist)
+            VALUES (?,?,?,?,?,?,?,'WAIT NEXT 5M',?,?)""",
+            (event_key, symbol, source, direction, stamp_text, high, low, now_text, now_text))
 
 
 # ---------------------------------------------------------------------
@@ -5799,6 +5880,10 @@ def _capture_volume_expansion_events(result, threshold=BIG_VOL_RVOL_MIN, referen
             stext = stamp.isoformat(timespec="seconds")
             rows.append((f"{symbol}|{tf}|{direction}|{stext}", symbol, tf, direction, volume, average,
                          rvol, price if price > 0 else None, stext, now_text))
+            if tf == "5M" and rvol >= 5.0:
+                _track_next_5m_breakout(symbol, "BIG MOVE 5X", "UP" if direction == "BUY" else "DOWN",
+                                        stamp, row.get("5M Candle High"), row.get("5M Candle Low"),
+                                        row.get("5M Candle Close"))
     if not rows:
         return 0
     with _memory_connect() as conn:
@@ -5899,6 +5984,11 @@ def _capture_big_move_events(result, reference_time=None):
                           row.get("15M RVOL"), row.get("Breakout Reason")))
 
         for status, direction, score, source, hi, lo, rvol, reason in cands:
+            direction_norm = str(direction or "").strip().upper()
+            if direction_norm in ("UP", "DOWN"):
+                _track_next_5m_breakout(symbol, f"BIG MOVE — {source}", direction_norm,
+                                        close_text, row.get("5M Candle High"), row.get("5M Candle Low"),
+                                        row.get("5M Candle Close"))
             rows.append((f"{symbol}|{source}|{status}|{today}", symbol, status, direction, float(score),
                          price if price > 0 else None, _safe_num(hi, np.nan), _safe_num(lo, np.nan),
                          _safe_num(rvol, np.nan), source, str(reason or "")[:300],
@@ -6002,10 +6092,14 @@ def _capture_liquidity_touch_events(result, reference_time=None):
             continue
         high = _safe_num(row.get("5M Candle High"), np.nan)
         low = _safe_num(row.get("5M Candle Low"), np.nan)
-        close = _safe_num(row.get("Last Price"), 0.0)
+        open_5m = _safe_num(row.get("5M Candle Open"), np.nan)
+        close_5m = _safe_num(row.get("5M Candle Close"), np.nan)
+        close = _safe_num(row.get("Last Price"), close_5m)
         rvol = _safe_num(row.get("5M RVOL"), 0.0)
-        if not (np.isfinite(high) and np.isfinite(low) and high >= low and close > 0):
+        if not (np.isfinite(high) and np.isfinite(low) and high >= low
+                and np.isfinite(open_5m) and np.isfinite(close_5m) and close > 0):
             continue
+        candle_direction = "BUY" if close_5m > open_5m else "SELL" if close_5m < open_5m else "DOJI"
 
         candidates = (
             ("15M", "BUY-SIDE", _safe_num(row.get("15M Buy-side Liquidity"), np.nan), high),
@@ -6021,16 +6115,25 @@ def _capture_liquidity_touch_events(result, reference_time=None):
             event_time = stamp.isoformat(timespec="seconds")
             event_key = f"{symbol}|{side}|{source_tf}|5M|{event_time}|{level:.8f}"
             rows.append((event_key, symbol, side, "5M", source_tf, float(level),
-                         float(extreme), float(high), float(low), float(rvol),
+                         float(extreme), float(high), float(low), float(open_5m),
+                         float(close_5m), candle_direction, float(rvol),
                          event_time, now_text))
+            # Liquidity sweep/reclaim bias: sell-side sweep + bullish candle = UP;
+            # buy-side sweep + bearish candle = DOWN. Confirm on the next 5M candle only.
+            if side == "SELL-SIDE" and candle_direction == "BUY" and close_5m > level:
+                _track_next_5m_breakout(symbol, f"LIQUIDITY — {source_tf}", "UP", stamp,
+                                        high, low, close_5m)
+            elif side == "BUY-SIDE" and candle_direction == "SELL" and close_5m < level:
+                _track_next_5m_breakout(symbol, f"LIQUIDITY — {source_tf}", "DOWN", stamp,
+                                        high, low, close_5m)
     if not rows:
         return 0
     with _memory_connect() as conn:
         before = conn.total_changes
         conn.executemany("""INSERT OR IGNORE INTO liquidity_touch_events
-            (event_key,symbol,side,timeframe,source_timeframe,level,touch_price,candle_high,candle_low,rvol,
-             signal_time_ist,captured_at_ist)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
+            (event_key,symbol,side,timeframe,source_timeframe,level,touch_price,candle_high,candle_low,
+             candle_open,candle_close,candle_direction,rvol,signal_time_ist,captured_at_ist)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
         return conn.total_changes - before
 
 
@@ -6231,6 +6334,7 @@ def _capture_all_dashboard_events(result, reference_time=None):
         cut = (pd.Timestamp.now(tz=IST) - pd.Timedelta(days=14)).isoformat(timespec="seconds")
         with _memory_connect() as conn:
             conn.execute("DELETE FROM big_move_events WHERE last_seen_ist<?", (cut,))
+            conn.execute("DELETE FROM next_5m_breakout_events WHERE signal_time_ist<?", (cut,))
     except Exception:
         pass
     return counts
@@ -6364,6 +6468,35 @@ def _render_live_stock_boards():
                 )
             })
 
+    st.markdown("#### ✅ NEXT 5-MINUTE HIGH / LOW BREAK CONFIRMATION")
+    breakout_board = _load_today_table(
+        """SELECT symbol,source,direction,signal_time_ist,signal_high,signal_low,status,
+                  confirm_time_ist,confirm_high,confirm_low,confirm_close
+           FROM next_5m_breakout_events
+           WHERE substr(signal_time_ist,1,10)=? AND status IN ('BUY CONFIRMED','SELL CONFIRMED')
+           ORDER BY confirm_time_ist DESC LIMIT 1000""",
+        (today,),
+    )
+    if breakout_board.empty:
+        st.info("ఇంకా next completed 5M candle signal candle HIGH/LOW break చేసి అదే level పైన/కింద CLOSE కాలేదు.")
+    else:
+        breakout_board = breakout_board.copy()
+        breakout_board["Signal Time"] = _hhmmss(breakout_board["signal_time_ist"])
+        breakout_board["Break Candle Time"] = _hhmmss(breakout_board["confirm_time_ist"])
+        for col in ("signal_high", "signal_low", "confirm_high", "confirm_low", "confirm_close"):
+            breakout_board[col] = pd.to_numeric(breakout_board[col], errors="coerce").round(2)
+        breakout_board = breakout_board.rename(columns={
+            "symbol": "Stock", "source": "Signal Type", "direction": "Initial Direction",
+            "signal_high": "Signal Candle High", "signal_low": "Signal Candle Low",
+            "status": "Confirmed Signal", "confirm_high": "Break Candle High",
+            "confirm_low": "Break Candle Low", "confirm_close": "Break Candle Close"
+        })
+        breakout_cols = ["Stock", "Signal Type", "Initial Direction", "Signal Time",
+                         "Signal Candle High", "Signal Candle Low", "Break Candle Time",
+                         "Break Candle High", "Break Candle Low", "Break Candle Close", "Confirmed Signal"]
+        st.dataframe(breakout_board[breakout_cols].head(200), hide_index=True, **_stretch())
+    st.caption("Signal candle తరువాత వచ్చే ఒక్క completed 5M candle మాత్రమే పరీక్షించబడుతుంది. BUY = next candle HIGH signal HIGH కంటే పైకి వెళ్లి CLOSE కూడా పైగా ఉండాలి. SELL = next candle LOW signal LOW కంటే కిందకు వెళ్లి CLOSE కూడా కింద ఉండాలి. లేకపోతే ఆ setup expire అవుతుంది.")
+
     st.subheader("📡 ONE-BOX LIVE SIGNAL FEED — ALL STOCK EVENTS")
     st.caption(
         "Scanner run చేసినప్పుడు capture అయిన BIG MOVEMENT, BIG VOLUME, BUY/SELL LIQUIDITY, "
@@ -6396,7 +6529,8 @@ def _render_live_stock_boards():
     # Dedicated alert board: completed 5M touches of saved 15M / 1H liquidity levels.
     st.markdown("#### 🎯 LIVE BUY / SELL LIQUIDITY LEVEL TOUCH ALERTS")
     touch_board = _load_today_table(
-        """SELECT symbol,side,timeframe,source_timeframe,level,touch_price,rvol,signal_time_ist
+        """SELECT symbol,side,timeframe,source_timeframe,level,touch_price,candle_open,candle_close,
+                  candle_direction,rvol,signal_time_ist
            FROM liquidity_touch_events
            WHERE substr(signal_time_ist,1,10)=?
            ORDER BY signal_time_ist DESC LIMIT 1000""",
@@ -6410,21 +6544,37 @@ def _render_live_stock_boards():
         touch_board["Liquidity Level"] = pd.to_numeric(touch_board["level"], errors="coerce").round(2)
         touch_board["Touch Price"] = pd.to_numeric(touch_board["touch_price"], errors="coerce").round(2)
         touch_board["RVOL"] = pd.to_numeric(touch_board["rvol"], errors="coerce").round(2)
+        touch_board["5M Open"] = pd.to_numeric(touch_board["candle_open"], errors="coerce").round(2)
+        touch_board["5M Close"] = pd.to_numeric(touch_board["candle_close"], errors="coerce").round(2)
+        side = touch_board["side"].astype(str).str.upper()
+        candle_dir = touch_board["candle_direction"].astype(str).str.upper()
+        level = pd.to_numeric(touch_board["level"], errors="coerce")
+        close_5m = pd.to_numeric(touch_board["candle_close"], errors="coerce")
+        # Buy-side liquidity above price swept + bearish close back below = SELL rejection.
+        # Sell-side liquidity below price swept + bullish close back above = BUY reclaim.
+        sell_confirm = side.eq("BUY-SIDE") & candle_dir.eq("SELL") & close_5m.lt(level)
+        buy_confirm = side.eq("SELL-SIDE") & candle_dir.eq("BUY") & close_5m.gt(level)
+        touch_board["5M Direction Signal"] = np.select(
+            [buy_confirm, sell_confirm],
+            ["BUY CONFIRMED", "SELL CONFIRMED"],
+            default="WAIT — DIRECTION NOT CONFIRMED"
+        )
         touch_board = touch_board.rename(columns={
             "symbol": "Stock", "side": "Liquidity Side", "timeframe": "Touch TF"
         })
         touch_board = touch_board.rename(columns={"source_timeframe": "Level TF"})
-        touch_cols = ["Touch Time (IST)", "Stock", "Liquidity Side", "Touch TF",
-                      "Level TF", "Liquidity Level", "Touch Price", "RVOL"]
+        touch_cols = ["Touch Time (IST)", "Stock", "Liquidity Side", "5M Direction Signal",
+                      "5M Open", "5M Close", "Touch TF", "Level TF",
+                      "Liquidity Level", "Touch Price", "RVOL"]
         tm1, tm2, tm3 = st.columns(3)
         tm1.metric("Stocks touched", int(touch_board["Stock"].nunique()))
         tm2.metric("BUY-side touches", int(touch_board["Liquidity Side"].eq("BUY-SIDE").sum()))
         tm3.metric("SELL-side touches", int(touch_board["Liquidity Side"].eq("SELL-SIDE").sum()))
         st.dataframe(touch_board[touch_cols].head(200), hide_index=True, **_stretch())
-    st.caption("ఈ పట్టిక completed 5M touches: Level TF = 15M లేదా 1H; Touch TF = 5M. Touch ఒక్కటే entry confirmation కాదు. BUY/SELL entry కోసం పైన 1H→5M Confirmation = CONFIRMED కావాలి.")
+    st.caption("Only completed 5M candles are used. SELL = BUY-side liquidity sweep + bearish 5M close back below the level; BUY = SELL-side liquidity sweep + bullish 5M close back above the level. Otherwise WAIT. A touch alone is not an entry.")
 
     # Dedicated, easy-to-read high-volume stock board (today's fresh completed candles).
-    st.markdown("#### 🔊 HIGH VOLUME STOCKS — BUY VOLUME / SELL VOLUME")
+    st.markdown("#### 🚀 BIG MOVE 5X — COMPLETED 5M BUY / SELL STOCKS")
     volume_board = _load_today_table(
         """SELECT symbol,timeframe,direction,candle_volume,average_volume,rvol,last_price,
                   signal_time_ist
@@ -6434,7 +6584,7 @@ def _render_live_stock_boards():
         (today,),
     )
     if volume_board.empty:
-        st.info("High-volume stocks కనిపించడానికి కనీసం ఒక fresh full scan అవసరం.")
+        st.info("Fresh completed 5M candles with RVOL ≥ 5.0x and matching BUY/SELL direction are not available yet.")
     else:
         volume_board = volume_board.copy()
         volume_board["RVOL"] = pd.to_numeric(volume_board["rvol"], errors="coerce")
@@ -6442,9 +6592,13 @@ def _render_live_stock_boards():
         volume_board["20-Candle Avg Volume"] = pd.to_numeric(volume_board["average_volume"], errors="coerce")
         volume_board["LTP"] = pd.to_numeric(volume_board["last_price"], errors="coerce")
         volume_board["Signal Time (IST)"] = _hhmmss(volume_board["signal_time_ist"])
-        volume_board["Volume Strength"] = np.where(
-            volume_board["RVOL"] >= 5.0, "5X VOLUME CONFIRMED", "BELOW 5X — NOT CONFIRMED"
-        )
+        # Dashboard only: 5M + 5x RVOL + directional completed candle.
+        volume_board = volume_board[
+            volume_board["timeframe"].astype(str).str.upper().eq("5M")
+            & volume_board["RVOL"].ge(5.0)
+            & volume_board["direction"].astype(str).str.upper().isin(["BUY", "SELL"])
+        ].copy()
+        volume_board["Volume Strength"] = "5M BIG MOVE — 5X CONFIRMED"
         volume_board = volume_board.sort_values(["RVOL", "signal_time_ist"], ascending=[False, False])
         volume_cols = ["symbol", "timeframe", "direction", "LTP", "Candle Volume",
                        "20-Candle Avg Volume", "RVOL", "Volume Strength", "Signal Time (IST)"]
@@ -6467,7 +6621,7 @@ def _render_live_stock_boards():
                 st.caption("No fresh SELL-volume rows.")
             else:
                 st.dataframe(sell_vol[volume_cols].head(100), hide_index=True, **_stretch())
-        st.caption("Only RVOL ≥ 5.0x is stored. UP/DOWN follows the completed candle body direction; this is a 5X volume + candle-direction confirmation, not proof of institutional order flow or guaranteed price continuation.")
+        st.caption("Dashboard filter: 5M timeframe only + completed candle + RVOL ≥ 5.0x + BUY/SELL candle body direction. This confirms abnormal volume with candle direction; it does not prove institutional net order flow or guarantee continuation.")
 
     # Dedicated early-movement / breakout board: keep WATCH separate from confirmed entries.
     st.markdown("#### 🚀 BIG BUY / BIG SELL WATCH + BREAKOUT WATCH")
