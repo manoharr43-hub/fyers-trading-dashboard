@@ -6291,6 +6291,125 @@ def _primary_direction_confirmation(row):
     return "WAIT"
 
 
+# ================= STRATEGY SHORTLIST (additive; no signal-engine mutation) =================
+def _render_strategy_shortlist(result):
+    """Rank only rows already produced by V18. Screening score is not probability."""
+    st.markdown("### 🎯 STRATEGY SHORTLIST — PAPER-TRADE FILTER")
+    st.caption("Existing result rows are read-only here. No scanner signal or order is changed/created.")
+    c1, c2, c3 = st.columns(3)
+    min_rvol = c1.slider("Minimum completed 5M RVOL", 1.0, 5.0, 2.0, 0.5, key="strategy_shortlist_rvol_v1")
+    max_age = c2.slider("Maximum sweep signal age (minutes)", 5, 60, 15, 5, key="strategy_shortlist_age_v1")
+    min_turnover = c3.number_input("Minimum 5M turnover (₹ Cr; 0 = no filter)", min_value=0.0, value=0.0, step=1.0, key="strategy_shortlist_turnover_v1")
+
+    if not isinstance(result, pd.DataFrame) or result.empty:
+        st.info("Scanner result rows లేవు.")
+        return
+    df = result.copy()
+
+    def col_num(names, default=np.nan):
+        for n in names:
+            if n in df.columns:
+                return pd.to_numeric(df[n], errors="coerce")
+        return pd.Series(default, index=df.index, dtype=float)
+
+    def col_text(names, default=""):
+        for n in names:
+            if n in df.columns:
+                return df[n].fillna(default).astype(str).str.strip()
+        return pd.Series(default, index=df.index, dtype=str)
+
+    quality = col_text(["Data Quality"], "FAIL").str.upper()
+    early = col_text(["1H→5M Early Signal"], "WAIT").str.upper()
+    confirm = col_text(["1H→5M Confirmation"], "NOT CONFIRMED").str.upper()
+    sig = col_text(["1H→5M Signal"], "WAIT").str.upper()
+
+    # Direction is determined by the signal prefix, not any BUY/SELL substring.
+    direction = np.where(
+        early.str.startswith("EARLY BUY"), "BUY",
+        np.where(early.str.startswith("EARLY SELL"), "SELL", "")
+    )
+    d = pd.Series(direction, index=df.index, dtype=str)
+
+    stamp_col = next((c for c in [
+        "1H→5M Early Signal Time (IST)",
+        "1H→5M Sweep Candle Time (IST)",
+        "Signal Time (IST)",
+    ] if c in df.columns), None)
+    if stamp_col:
+        parsed = df[stamp_col].map(_as_ist_timestamp)
+        iso = parsed.map(lambda t: t.isoformat() if t is not None else None)
+        stamps = pd.to_datetime(iso, errors="coerce", utc=True).dt.tz_convert(IST)
+    else:
+        stamps = pd.Series(pd.NaT, index=df.index, dtype=f"datetime64[ns, {IST}]")
+
+    now = pd.Timestamp.now(tz=IST)
+    age = (now - stamps).dt.total_seconds() / 60.0
+    signal_hhmm = stamps.dt.strftime("%H:%M").fillna("")
+    signal_time_ok = signal_hhmm.ge("09:30") & signal_hhmm.le("15:00")
+
+    price = col_num(["Last Price", "LTP", "Price"])
+    rvol = col_num(["5M RVOL", "5M RVOL SMA20", "RVOL"])
+    turnover = col_num(["5M Turnover Cr", "Session Turnover Cr"], 0.0)
+    regime = col_text(["Market Regime"], "NO DATA").str.upper()
+    trend = col_text(["1H Common Trend", "1H Trend"], "NO DATA").str.upper()
+    score = col_num(["Best Stock Score"], 0.0).fillna(0).clip(0, 100)
+    eqh = col_text(["1H Equal High Liquidity", "Equal High Liquidity"], "NO").str.upper()
+    eql = col_text(["1H Equal Low Liquidity", "Equal Low Liquidity"], "NO").str.upper()
+
+    trend_ok = ((d.eq("BUY") & trend.str.contains("BULL", regex=False))
+                | (d.eq("SELL") & trend.str.contains("BEAR", regex=False)))
+    # Relevant swept-side equal liquidity: BUY setup uses equal lows; SELL uses equal highs.
+    eq_relevant = (d.eq("BUY") & eql.eq("YES")) | (d.eq("SELL") & eqh.eq("YES"))
+    confirmed = confirm.eq("CONFIRMED") & sig.isin(["BUY", "SELL"]) & sig.eq(d)
+
+    mask = (
+        quality.eq("PASS") & d.isin(["BUY", "SELL"]) & stamps.notna()
+        & age.ge(-2) & age.le(max_age) & signal_time_ok
+        & price.gt(100) & rvol.ge(min_rvol) & trend_ok
+        & ~regime.str.contains("HIGH VOLATILITY|SIDEWAYS", regex=True)
+        & turnover.fillna(0).ge(min_turnover)
+    )
+    out = df.loc[mask].copy()
+    if out.empty:
+        st.warning("ఈ కఠిన filters ప్రకారం shortlist లేదు. ఇది సాధారణం; filter pass కాకపోతే trade force చేయవద్దు.")
+        return
+
+    ix = out.index
+    # Raw components max to 115; normalized to a bounded screening score /100.
+    raw = (
+        40.0 + eq_relevant.loc[ix].astype(float) * 20.0
+        + ((rvol.loc[ix].clip(2, 5) - 2) / 3 * 20).fillna(0)
+        + ((max_age - age.loc[ix]).clip(0, max_age) / max_age * 10).fillna(0)
+        + score.loc[ix] / 10.0
+        + confirmed.loc[ix].astype(float) * 15.0
+    )
+    out["Shortlist Direction"] = d.loc[ix]
+    out["Setup Status"] = np.where(
+        confirmed.loc[ix], "CONFIRMED — ENTRY READY (PAPER ONLY)",
+        "SWEPT — WAIT 5M CONFIRM"
+    )
+    out["Signal Age (min)"] = age.loc[ix].round(1)
+    out["Shortlist Score /100"] = (raw / 115.0 * 100.0).clip(0, 100).round(1)
+    out["Trend Alignment"] = trend.loc[ix]
+    out["RVOL Used"] = rvol.loc[ix].round(2)
+    out["Turnover Cr"] = turnover.loc[ix]
+    out = out.sort_values(["Setup Status", "Shortlist Score /100"], ascending=[True, False]).head(15)
+
+    preferred = [
+        "Symbol", "Shortlist Direction", "Setup Status", "Shortlist Score /100", "Signal Age (min)",
+        "Last Price", "5M RVOL", "5M Turnover Cr", "1H Common Trend", "1H→5M Early Signal",
+        "1H→5M Early Signal Time (IST)", "1H→5M Confirmation", "1H→5M Confirm Candle Time (IST)",
+        "Best Stock Score", "Best Stock Reason", "Stop Loss", "Target 1",
+    ]
+    cols = [c for c in preferred if c in out.columns]
+    st.dataframe(out[cols], hide_index=True, **_stretch())
+    st.caption(
+        "Shortlist Score /100 is a normalized screening rank—not win probability. "
+        "ENTRY READY means V18 confirmation fields agree; independently validate spread, liquidity, "
+        "risk and SL before any paper order. This widget does not place trades."
+    )
+
+
 def show_ai_multi_agent_scanner(client=None):
     """Streamlit page. client is retained for app.py compatibility."""
     st.title("🚀 NSE AI PRO V18 — LIVE MARKET DASHBOARD + SCANNER")
@@ -6920,6 +7039,7 @@ def show_ai_multi_agent_scanner(client=None):
     ] if c in quick_view.columns]
     st.caption("5M = primary trigger • 15M = direction confirmation • 1H = context. PRE-BIG = early watch, not confirmed. Order-book depth is not included; Yahoo Finance OHLCV is the only market-data source.")
     _show_blink_score_table(quick_view[quick_cols].head(300), score_col="Best Stock Score", threshold=80)
+    _render_strategy_shortlist(result)
 
     with st.expander("🔎 ADVANCED REPORTS — LIQUIDITY, SWEEPS, AI, BIG MOVE & AGENT DETAILS", expanded=False):
         candle_count, scan_count, memory_symbols = _memory_stats()
