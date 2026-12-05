@@ -828,6 +828,115 @@ def _render_live_volume_expansion_panel():
     st.caption("Alert threshold: completed candle volume ≥ 2.0 × average of the previous 20 completed candles. RVOL 2.0–2.99x = strong; ≥3x = extreme. Candle-body direction is a watch only, not proof of executed buying/selling.")
 
 
+
+def _ensure_lbm_table():
+    """Create the additive BIG MOVE + 1H liquidity + sweep event ledger."""
+    with _memory_connect() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS liq_bigmove_events (
+            event_key TEXT PRIMARY KEY, symbol TEXT NOT NULL, setup TEXT NOT NULL,
+            direction TEXT, move_votes INTEGER, price REAL, liq_side TEXT,
+            liq_level REAL, dist_pct REAL, sweep_time_ist TEXT, confirm_time_ist TEXT,
+            candle_time_ist TEXT NOT NULL, rvol REAL,
+            captured_at_ist TEXT NOT NULL, last_seen_ist TEXT NOT NULL)""")
+
+
+def _capture_liq_bigmove_events(result, reference_time=None, max_dist=0.5):
+    """Save 1H-liquidity + big-move + sweep setups after a fresh 5M close."""
+    if not isinstance(result, pd.DataFrame) or result.empty:
+        return 0
+    _ensure_lbm_table()
+    now_text = datetime.now(IST).isoformat(timespec="seconds")
+    today = _today_text()
+    rows = []
+    for _, r in result.iterrows():
+        if str(r.get("Data Quality", "PASS")).strip().upper() != "PASS":
+            continue
+        symbol = str(r.get("Symbol", "") or "").strip()
+        candle = _as_ist_timestamp(r.get("5M Candle Close (IST)"))
+        if not symbol or candle is None or not _candle_is_recent(candle, 10, now=reference_time):
+            continue
+        price = _safe_num(r.get("Last Price"), 0.0)
+        if price <= 0:
+            continue
+        t = lambda k: str(r.get(k, "") or "").upper()
+        votes = {"UP": 0, "DOWN": 0}
+        for s in ("UP", "DOWN"):
+            votes[s] += int(t("PRE-BIG Direction") == s and "WATCH" in t("PRE-BIG Status"))
+            votes[s] += int(t("Early Compression Direction") == s and "WATCH" in t("Early Compression Status"))
+            votes[s] += int(t("Pre-Move Direction") == s and "WATCH" in t("Directional Pre-Move"))
+            votes[s] += int(t("Big Move V2 Direction") == s)
+            votes[s] += int(t("Advanced Big Move") == "PRE-BIG WATCH" and t("Big Move Direction") == s)
+            votes[s] += int(f"IMPULSE BUILDING {s}" in t("Impulse Status"))
+        move_dir = ("UP" if votes["UP"] >= 1 and votes["UP"] > votes["DOWN"] else
+                    "DOWN" if votes["DOWN"] >= 1 and votes["DOWN"] > votes["UP"] else "")
+        buy = _safe_num(r.get("1H Buy-side Liquidity"), np.nan)
+        sell = _safe_num(r.get("1H Sell-side Liquidity"), np.nan)
+        bd = abs(buy - price) / price * 100 if np.isfinite(buy) else np.inf
+        sd = abs(price - sell) / price * 100 if np.isfinite(sell) else np.inf
+        side, level, dist = ("BUY-SIDE", buy, bd) if bd <= sd else ("SELL-SIDE", sell, sd)
+        early = t("1H→5M Early Signal")
+        sweep_time = _as_ist_timestamp(r.get("1H→5M Sweep Candle Time (IST)"))
+        confirm_time = _as_ist_timestamp(r.get("1H→5M Confirm Candle Time (IST)"))
+        confirmed = t("1H→5M Confirmation") == "CONFIRMED" and t("1H→5M Signal") in ("BUY", "SELL")
+        rvol = _safe_num(r.get("5M RVOL"), 0.0)
+        cand = None
+        if confirmed and confirm_time is not None and _candle_is_recent(confirm_time, 15, now=reference_time):
+            d = "UP" if t("1H→5M Signal") == "BUY" else "DOWN"
+            cand = ("SWEEP + 5M CONFIRMED", d, confirm_time, f"{symbol}|CONF|{confirm_time.isoformat()}")
+        elif early.startswith(("EARLY BUY", "EARLY SELL")) and sweep_time is not None and _candle_is_recent(sweep_time, 15, now=reference_time):
+            d = "UP" if early.startswith("EARLY BUY") else "DOWN"
+            cand = ("1H SWEEP — WAIT 5M CONFIRM", d, sweep_time, f"{symbol}|SWEEP|{sweep_time.isoformat()}")
+        elif move_dir and dist <= max_dist:
+            cand = ("NEAR 1H LIQUIDITY + BIG MOVE WATCH", move_dir, candle, f"{symbol}|NEAR|{move_dir}|{today}")
+        if cand is None:
+            continue
+        setup, d, ev_time, key = cand
+        rows.append((key, symbol, setup, d, max(votes.values()), price, side,
+                     float(level) if np.isfinite(level) else None,
+                     round(float(dist), 3) if np.isfinite(dist) else None,
+                     sweep_time.isoformat(timespec="seconds") if sweep_time is not None else None,
+                     confirm_time.isoformat(timespec="seconds") if confirm_time is not None else None,
+                     ev_time.isoformat(timespec="seconds"), rvol, now_text, now_text))
+    if not rows:
+        return 0
+    with _memory_connect() as conn:
+        conn.executemany("""INSERT INTO liq_bigmove_events
+            (event_key,symbol,setup,direction,move_votes,price,liq_side,liq_level,dist_pct,
+             sweep_time_ist,confirm_time_ist,candle_time_ist,rvol,captured_at_ist,last_seen_ist)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(event_key) DO UPDATE SET price=excluded.price, move_votes=excluded.move_votes,
+              dist_pct=excluded.dist_pct, rvol=excluded.rvol, last_seen_ist=excluded.last_seen_ist""", rows)
+        conn.execute("DELETE FROM liq_bigmove_events WHERE captured_at_ist < ?",
+                     ((pd.Timestamp.now(tz=IST) - pd.Timedelta(days=14)).isoformat(timespec="seconds"),))
+    return len(rows)
+
+
+def _render_liq_bigmove_dashboard():
+    """Render today's BIG MOVE + 1H liquidity + sweep watch rows."""
+    st.markdown("#### 🎯 BIG MOVE + 1H LIQUIDITY + SWEEP — 5M CLOSE SIGNALS")
+    _ensure_lbm_table()
+    df = _load_today_table("""SELECT symbol,setup,direction,move_votes,price,liq_side,liq_level,dist_pct,
+        sweep_time_ist,confirm_time_ist,candle_time_ist,rvol,last_seen_ist FROM liq_bigmove_events
+        WHERE substr(candle_time_ist,1,10)=? ORDER BY candle_time_ist DESC LIMIT 500""", (_today_text(),))
+    if df.empty:
+        st.info("ఇంకా ఏ stock షరతులకు సరిపోలలేదు. ప్రతి 5M candle close తర్వాత scan పూర్తయ్యాక ఇక్కడ కనిపిస్తాయి.")
+        return
+    df = df.copy()
+    df["Signal Time (IST)"] = _hhmmss(df["candle_time_ist"])
+    df["Sweep Time"] = _hhmmss(df["sweep_time_ist"]).fillna("—")
+    df["Confirm Time"] = _hhmmss(df["confirm_time_ist"]).fillna("—")
+    df["Last Seen"] = _hhmmss(df["last_seen_ist"])
+    df["Setup Rank"] = df["setup"].map({"SWEEP + 5M CONFIRMED": 0, "1H SWEEP — WAIT 5M CONFIRM": 1}).fillna(2)
+    df = df.sort_values(["Setup Rank", "candle_time_ist"], ascending=[True, False])
+    df = df.rename(columns={"symbol": "Stock", "setup": "Setup", "direction": "Big Move",
+                            "move_votes": "Votes", "price": "LTP", "liq_side": "1H Side",
+                            "liq_level": "1H Level", "dist_pct": "Dist %", "rvol": "RVOL"})
+    cols = ["Signal Time (IST)", "Stock", "Setup", "Big Move", "Votes", "LTP", "1H Side",
+            "1H Level", "Dist %", "Sweep Time", "Confirm Time", "RVOL", "Last Seen"]
+    st.dataframe(df[cols].head(200), hide_index=True, **_stretch())
+    st.caption("Signal Time = సంబంధిత 5M candle close సమయం. ఇవి watch setups; entry కోసం 'SWEEP + 5M CONFIRMED' మరియు Final Signal BUY/SELL చూడండి.")
+
+
 def _render_live_dashboard_body():
     """Render dashboard using SQLite; price refresh is throttled by the fragment clock."""
     refresh_result = _refresh_live_signal_prices()
@@ -836,6 +945,7 @@ def _render_live_dashboard_body():
     st.subheader("📡 LIVE MARKET DASHBOARD")
     st.caption("Dashboard refresh: 60 seconds • Independent 1M liquidity-touch polling (nearest 100 saved levels) • Full Big Move scan remains separate")
     _render_live_liquidity_touch_monitor(liquidity_refresh)
+    _render_liq_bigmove_dashboard()
     if refresh_result.get("error"):
         st.warning(f"Yahoo price update issue: {refresh_result['error']}. Last saved prices are retained and labelled by age.")
 
@@ -5940,7 +6050,8 @@ def _capture_all_dashboard_events(result, reference_time=None):
                      ("big_volume", _capture_volume_expansion_events),
                      ("big_move", _capture_big_move_events),
                      ("liquidity_watch", _capture_liquidity_watch),
-                     ("liquidity_touch", _capture_liquidity_touch_events)):
+                     ("liquidity_touch", _capture_liquidity_touch_events),
+                     ("liq_bigmove", _capture_liq_bigmove_events)):
         try:
             counts[name] = fn(result, reference_time=reference_time)
         except Exception as exc:
