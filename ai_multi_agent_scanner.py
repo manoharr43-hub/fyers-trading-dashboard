@@ -7297,6 +7297,31 @@ def show_ai_multi_agent_scanner(client=None):
     ] if c in quick_view.columns]
     st.caption("5M = primary trigger • 15M = direction confirmation • 1H = context. PRE-BIG = early watch, not confirmed. Order-book depth is not included; Yahoo Finance OHLCV is the only market-data source.")
     _show_blink_score_table(quick_view[quick_cols].head(300), score_col="Best Stock Score", threshold=80)
+
+    # CHART OBSERVATION — dedicated visible panel, independent of Quick filter.
+    st.subheader("📐 CHART OBSERVATION — 15M ORDER BLOCK / LIQUIDITY / GANN")
+    obs_cols = [c for c in [
+        "Symbol", "Last Price", "Chart Observation", "Obs Bias",
+        "Obs Gann Base", "Obs Nearest Gann", "Obs Bull OB", "Obs Bear OB",
+        "15M Buy-side Liquidity", "15M Sell-side Liquidity",
+        "1H Buy-side Liquidity", "1H Sell-side Liquidity",
+    ] if c in result.columns]
+    if obs_cols and not result.empty:
+        obs_view = result[obs_cols].copy()
+        if "Chart Observation" in obs_view.columns:
+            obs_view["Chart Observation"] = obs_view["Chart Observation"].fillna("NO DATA")
+        ready_count = int(
+            result.get("Chart Observation", pd.Series(index=result.index, dtype=object))
+            .fillna("NO DATA").astype(str).ne("NO DATA").sum()
+        )
+        st.caption(
+            f"Observation ready: {ready_count}/{len(result)} symbols • Uses completed 15M candles • "
+            "Informational only; does not modify Final Signal or Action Signal."
+        )
+        _show_blink_score_table(obs_view.head(300), score_col="Obs Bias", threshold=999)
+    else:
+        st.info("Chart Observation columns are not present in scan results. Confirm this updated scanner module is the one imported by app.py, then run a fresh scan.")
+
     _render_strategy_shortlist(result)
 
     with st.expander("🔎 ADVANCED REPORTS — LIQUIDITY, SWEEPS, AI, BIG MOVE & AGENT DETAILS", expanded=False):
