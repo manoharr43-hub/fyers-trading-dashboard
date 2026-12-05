@@ -3715,6 +3715,126 @@ def _common_indicator_engine(frames):
     out["Common Gate Reason"] = "All strict common checks passed" if status == "PASS" else "; ".join(failed)
     return out
 
+# =====================================================================
+# CHART OBSERVATION (additive): OB zones + liquidity + Gann 90/180/270/360
+# price-reaction detector on completed 15M candles. Informational only;
+# never changes Final Signal / Action Signal.
+# =====================================================================
+GANN_BASE_OVERRIDE = {}   # e.g. {"PRESTIGE": 1701.35}  <- base read from your Pine indicator
+GANN_DEGREES = (90, 180, 270, 360)
+
+
+def _gann_levels(base, steps_below=1, steps_above=1):
+    """Square-of-9 style ladder: level = (sqrt(base) + deg/180)^2, verified on the chart."""
+    if not np.isfinite(base) or base <= 0:
+        return []
+    root, out = math.sqrt(base), []
+    for cycle in range(-steps_below, steps_above + 1):
+        for deg in GANN_DEGREES:
+            total = cycle * 360 + deg
+            level = (root + total / 180.0) ** 2
+            out.append((f"{total % 360 or 360}deg" if cycle == 0 else f"{total}deg", level))
+    return out
+
+
+def _order_blocks_15m(d, lookback=40):
+    """Last opposing candle before a displacement that closes beyond the prior swing."""
+    bull, bear = None, None
+    n = len(d)
+    start = max(6, n - lookback)
+    for i in range(n - 3, start - 1, -1):
+        c = d.iloc[i]
+        later = d.iloc[i + 1:i + 4]
+        prior_hi = float(d["High"].iloc[max(0, i - 5):i].max())
+        prior_lo = float(d["Low"].iloc[max(0, i - 5):i].min())
+        if bull is None and c["Close"] < c["Open"] and float(later["Close"].max()) > prior_hi:
+            bull = (float(c["Low"]), float(c["High"]), str(c["Time"])[:16])
+        if bear is None and c["Close"] > c["Open"] and float(later["Close"].min()) < prior_lo:
+            bear = (float(c["Low"]), float(c["High"]), str(c["Time"])[:16])
+        if bull and bear:
+            break
+    return bull, bear
+
+
+def _chart_observation(frame_15m, row=None, recent=8):
+    out = {"Chart Observation": "NO DATA", "Obs Bias": "WAIT",
+           "Obs Gann Base": None, "Obs Nearest Gann": None,
+           "Obs Bull OB": None, "Obs Bear OB": None}
+    req = {"Time", "Open", "High", "Low", "Close"}
+    try:
+        row = row or {}
+        if not isinstance(frame_15m, pd.DataFrame) or not req.issubset(frame_15m.columns) or len(frame_15m) < 40:
+            return out
+        d = frame_15m.sort_values("Time").reset_index(drop=True).tail(120).reset_index(drop=True)
+        for col in ("Open", "High", "Low", "Close"):
+            d[col] = pd.to_numeric(d[col], errors="coerce")
+        d = d.dropna(subset=["Open", "High", "Low", "Close"]).reset_index(drop=True)
+        if len(d) < 40:
+            return out
+        price = float(d["Close"].iloc[-1])
+        symbol = str(row.get("Symbol", "")).upper()
+        base = float(GANN_BASE_OVERRIDE.get(symbol, np.nan))
+        base_note = "override"
+        if not np.isfinite(base):
+            base = float(d["Low"].tail(100).min())   # approximation; set GANN_BASE_OVERRIDE for exact match
+            base_note = "auto-low (approx)"
+        gann_levels = [(f"Gann {n}", v) for n, v in _gann_levels(base)]
+        levels = list(gann_levels)
+        for key, name in (("15M Buy-side Liquidity", "BUY-side liq"), ("15M Sell-side Liquidity", "SELL-side liq"),
+                          ("1H Buy-side Liquidity", "1H BUY-side liq"), ("1H Sell-side Liquidity", "1H SELL-side liq")):
+            v = _safe_num(row.get(key), np.nan)
+            if np.isfinite(v):
+                levels.append((name, v))
+        bull_ob, bear_ob = _order_blocks_15m(d)
+        if bull_ob:
+            out["Obs Bull OB"] = f"{bull_ob[0]:.2f}-{bull_ob[1]:.2f}"
+            levels.append(("Bullish OB top", bull_ob[1]))
+            levels.append(("Bullish OB low", bull_ob[0]))
+        if bear_ob:
+            out["Obs Bear OB"] = f"{bear_ob[0]:.2f}-{bear_ob[1]:.2f}"
+            levels.append(("Bearish OB low", bear_ob[0]))
+            levels.append(("Bearish OB top", bear_ob[1]))
+        near_gann = min(gann_levels, key=lambda x: abs(x[1] - price)) if gann_levels else None
+        notes, bias_up, bias_dn = [], 0, 0
+        tail = d.tail(recent)
+        for name, lvl in levels:
+            if abs(lvl - price) / price > 0.02:       # ignore levels farther than 2%
+                continue
+            for _, c in tail.iloc[::-1].iterrows():
+                hi, lo, cl, op = float(c["High"]), float(c["Low"]), float(c["Close"]), float(c["Open"])
+                if not (lo <= lvl <= hi):
+                    continue
+                t = str(c["Time"])[11:16]
+                if lo < lvl and cl > lvl and (min(op, cl) - lo) > abs(cl - op):
+                    notes.append(f"{name} {lvl:.2f}: sweep + reclaim UP @{t}"); bias_up += 1
+                elif hi > lvl and cl < lvl and (hi - max(op, cl)) > abs(cl - op):
+                    notes.append(f"{name} {lvl:.2f}: sweep + rejection DOWN @{t}"); bias_dn += 1
+                elif cl > lvl and op < lvl:
+                    notes.append(f"{name} {lvl:.2f}: close above (break) @{t}"); bias_up += 1
+                elif cl < lvl and op > lvl:
+                    notes.append(f"{name} {lvl:.2f}: close below (break) @{t}"); bias_dn += 1
+                else:
+                    notes.append(f"{name} {lvl:.2f}: touched @{t}")
+                break
+        in_bull = bull_ob and bull_ob[0] <= price <= bull_ob[1]
+        in_bear = bear_ob and bear_ob[0] <= price <= bear_ob[1]
+        if in_bull:
+            notes.append("price inside Bullish OB"); bias_up += 1
+        if in_bear:
+            notes.append("price inside Bearish OB"); bias_dn += 1
+        bias = "UP" if bias_up > bias_dn else "DOWN" if bias_dn > bias_up else "WAIT"
+        out.update({
+            "Chart Observation": "; ".join(notes[:6]) if notes else "No level reaction in last %d candles" % recent,
+            "Obs Bias": bias,
+            "Obs Gann Base": f"{base:.2f} ({base_note})",
+            "Obs Nearest Gann": f"{near_gann[0]} {near_gann[1]:.2f}" if near_gann else None,
+        })
+        return out
+    except Exception as exc:
+        out["Chart Observation"] = "Observation error: " + str(exc)[:100]
+        return out
+
+
 def _make_result_row(symbol, yahoo_symbol, payload):
     frames = payload.get("frames", {})
     quality = _data_quality_gate(frames)
@@ -3890,6 +4010,7 @@ def _make_result_row(symbol, yahoo_symbol, payload):
     row.update(_pine_15m_liquidity_engine(frame_15m, pivot_len=5, atr_len=14, equal_atr_tolerance=0.15))
     row.update(_early_compression_agent(frame_5m, frame_15m, frame_1h, row))
     row.update(_extra_formulas(frame_5m, row))
+    row.update(_chart_observation(frame_15m, row))
     row.update(_breakout_breakdown_signal(frame_15m))
     row.update(_multi_tf_breakout(frames))
     main_break = row.get("Breakout Signal", "WAIT")
@@ -7172,6 +7293,7 @@ def show_ai_multi_agent_scanner(client=None):
         "Early Compression Volume Build", "Impulse Status", "Impulse Direction", "Impulse Score",
         "Impulse ATR Move", "Impulse RVOL", "Impulse Stage", "Extended Move Warning",
         "Signal Time (IST)", "Scan Time (IST)", "Best Stock Reason",
+        "Chart Observation", "Obs Bias", "Obs Nearest Gann", "Obs Bull OB", "Obs Bear OB",
     ] if c in quick_view.columns]
     st.caption("5M = primary trigger • 15M = direction confirmation • 1H = context. PRE-BIG = early watch, not confirmed. Order-book depth is not included; Yahoo Finance OHLCV is the only market-data source.")
     _show_blink_score_table(quick_view[quick_cols].head(300), score_col="Best Stock Score", threshold=80)
