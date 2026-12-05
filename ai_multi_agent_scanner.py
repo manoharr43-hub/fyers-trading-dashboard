@@ -473,6 +473,7 @@ def _risk_levels_for_event(row, direction, entry):
 
 def _prune_event_ledgers(signal_days=90, liquidity_days=14):
     """Bound local event-ledger growth while retaining recent accuracy history."""
+    _ensure_patch_tables()  # FIX 1: liquidity_touch_events must exist before DELETE
     now = pd.Timestamp.now(tz=IST)
     sig_cut = (now - pd.Timedelta(days=signal_days)).isoformat(timespec="seconds")
     liq_cut = (now - pd.Timedelta(days=liquidity_days)).isoformat(timespec="seconds")
@@ -627,6 +628,16 @@ def _load_liquidity_sweep_events(limit=500):
         return pd.DataFrame()
 
 
+def _norm_direction(value):
+    """FIX 4: show BUY/UP and SELL/DOWN consistently (display only; DB unchanged)."""
+    v = str(value or "").strip().upper()
+    if v in ("BUY", "UP"):
+        return "UP"
+    if v in ("SELL", "DOWN"):
+        return "DOWN"
+    return v or "WAIT"
+
+
 def _render_live_liquidity_sweep_panel():
     """Show persisted liquidity/sweep event times on the existing Live Market Dashboard."""
     st.markdown("#### 💧 BUY / SELL LIQUIDITY + SWEEP SIGNAL TIMES (IST)")
@@ -637,6 +648,7 @@ def _render_live_liquidity_sweep_panel():
     liq = liq.copy()
     liq["Signal Time (IST)"] = pd.to_datetime(liq["signal_time_ist"], errors="coerce", utc=True).dt.tz_convert(IST).dt.strftime("%Y-%m-%d %H:%M:%S IST")
     liq["Liquidity Level"] = liq["level"].map(lambda x: f"{x:.2f}" if pd.notna(x) else "—")
+    liq["direction"] = liq["direction"].map(_norm_direction)  # FIX 4
     liq = liq.rename(columns={"symbol":"Stock", "timeframe":"Timeframe", "event_type":"Signal", "direction":"Direction"})
     liq = liq.rename(columns={"candle_volume":"Candle Volume", "average_volume":"Average Volume (20)", "rvol":"RVOL"})
     view_cols = ["Stock", "Timeframe", "Signal", "Direction", "Liquidity Level", "Candle Volume", "Average Volume (20)", "RVOL", "Signal Time (IST)"]
@@ -1450,7 +1462,15 @@ def _liquidity_levels_and_sweeps(df, lookback=30, timeframe_minutes=15):
         sell_idx, sell_liq = min(swing_lows, key=lambda item: item[1])
     else:
         sell_idx = int(np.argmin(lows)); sell_liq = float(lows[sell_idx])
-    eq_tol = max(abs(close_prev) * 0.0015, 1e-9)
+    # FIX 3: ATR-based tolerance (0.15 x ATR14) with a 0.03% price floor
+    _pc = prior["Close"].astype(float).shift(1)
+    _tr = pd.concat([
+        (prior["High"] - prior["Low"]).astype(float),
+        (prior["High"].astype(float) - _pc).abs(),
+        (prior["Low"].astype(float) - _pc).abs(),
+    ], axis=1).max(axis=1)
+    _atr = _safe_num(_tr.tail(14).mean(), 0.0)
+    eq_tol = max(0.15 * _atr, abs(close_prev) * 0.0003, 1e-9)
     equal_high = any(abs(a[1]-b[1]) <= eq_tol for i, a in enumerate(swing_highs) for b in swing_highs[i+1:])
     equal_low = any(abs(a[1]-b[1]) <= eq_tol for i, a in enumerate(swing_lows) for b in swing_lows[i+1:])
     high, low = _safe_num(last["High"]), _safe_num(last["Low"])
@@ -4135,7 +4155,12 @@ def _scan_batch(batch, period, include_early=True):
             [original_by_ticker[t] for t in tickers], label
         )
         cached = {ticker: cached.get(original_by_ticker[ticker], pd.DataFrame()) for ticker in tickers}
-        stale_tickers = [t for t in tickers if not _cached_candles_are_fresh(cached[t], minutes)]
+        # FIX 2A: a "fresh" 1H cache with <200 bars can never satisfy EMA200 -> force refetch
+        stale_tickers = [
+            t for t in tickers
+            if (not _cached_candles_are_fresh(cached[t], minutes))
+            or (label == "1H" and len(cached[t]) < 200)
+        ]
         # Only request symbols whose saved candle set is stale or missing. This is
         # faster than downloading a 2-day overlap for every stock on every scan.
         fresh_frames, errors = {}, {}
@@ -4146,7 +4171,7 @@ def _scan_batch(batch, period, include_early=True):
                 # Common gate uses 1H EMA200. A recently refreshed but legacy
                 # 30d cache is still inadequate; force a long-history backfill.
                 if label == "1H" and len(cached[ticker]) < 200:
-                    required_period = "59d"
+                    required_period = "180d"  # FIX 2B: Yahoo 60m supports up to ~730d
                 else:
                     required_period = _cache_gap_fetch_period(cached[ticker], period)
                 period_groups.setdefault(required_period, []).append(ticker)
