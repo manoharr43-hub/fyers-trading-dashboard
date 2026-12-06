@@ -496,17 +496,23 @@ def _as_ist_timestamp(value):
         return None
 
 
-SIGNAL_MAX_AGE_MINUTES = 45
+# Final BUY/SELL entries must still be actionable when captured.
+SIGNAL_MAX_AGE_MINUTES = 20
+# Keep the wider window for informational sweep/watch events and snapshots.
+OTHER_EVENT_MAX_AGE_MINUTES = 45
 
 
-def _is_fresh_signal_time(stamp, now=None):
+def _is_fresh_signal_time(stamp, now=None, max_age_minutes=OTHER_EVENT_MAX_AGE_MINUTES):
     if stamp is None:
         return False
     now = _as_ist_timestamp(now) if now is not None else pd.Timestamp.now(tz=IST)
     if now is None:
         now = pd.Timestamp.now(tz=IST)
-    age = (now - stamp).total_seconds() / 60.0
-    return -2.0 <= age <= SIGNAL_MAX_AGE_MINUTES
+    parsed_stamp = _as_ist_timestamp(stamp)
+    if parsed_stamp is None:
+        return False
+    age = (now - parsed_stamp).total_seconds() / 60.0
+    return -2.0 <= age <= max_age_minutes
 
 
 def _risk_levels_for_event(row, direction, entry):
@@ -532,6 +538,10 @@ def _prune_event_ledgers(signal_days=90, liquidity_days=14):
     liq_cut = (now - pd.Timedelta(days=liquidity_days)).isoformat(timespec="seconds")
     with _memory_connect() as conn:
         conn.execute("""DELETE FROM signal_price_snapshots WHERE event_id IN
+                        (SELECT event_id FROM signal_events WHERE created_at_ist<?)""", (sig_cut,))
+        # Delete child research rows before parent signal rows. The research table
+        # intentionally has no ON DELETE CASCADE for compatibility with old DBs.
+        conn.execute("""DELETE FROM signal_atr_research_outcomes WHERE event_id IN
                         (SELECT event_id FROM signal_events WHERE created_at_ist<?)""", (sig_cut,))
         conn.execute("DELETE FROM signal_events WHERE created_at_ist<?", (sig_cut,))
         conn.execute("DELETE FROM liquidity_sweep_events WHERE captured_at_ist<?", (liq_cut,))
@@ -650,11 +660,6 @@ def _capture_liquidity_sweep_events(result, reference_time=None):
     if not rows:
         return 0
     with _memory_connect() as conn:
-        # One-time cleanup for older versions that incorrectly tracked sweeps as trades.
-        conn.execute("""UPDATE signal_events
-            SET status='WATCH', outcome='NOT A TRADE', data_status='SWEEP WATCH'
-            WHERE UPPER(signal_type) IN ('SWEEP UP','SWEEP DOWN')
-              AND (UPPER(status)='ACTIVE' OR UPPER(outcome) IN ('PENDING','ACTIVE'))""")
         before = conn.total_changes
         conn.executemany("""INSERT OR IGNORE INTO liquidity_sweep_events
             (event_key,symbol,timeframe,event_type,level,direction,signal_time_ist,captured_at_ist,candle_volume,average_volume,rvol)
@@ -767,6 +772,37 @@ def _load_live_signal_events(limit=10000):
         return events, snapshots
     except Exception:
         return pd.DataFrame(), pd.DataFrame()
+
+
+def _count_missed_confirmations(conn, today_start, minutes=15):
+    """Count aged 1H→5M EARLY WATCH events without a matching Final BUY/SELL."""
+    watch = conn.execute("""SELECT symbol,direction,signal_time_ist FROM signal_events
+        WHERE UPPER(status)='WATCH' AND signal_type LIKE '1H→5M EARLY%'
+          AND signal_time_ist>=?""", (today_start,)).fetchall()
+    final = conn.execute("""SELECT symbol,direction,signal_time_ist FROM signal_events
+        WHERE UPPER(signal_type) IN ('BUY','SELL') AND signal_time_ist>=?""",
+        (today_start,)).fetchall()
+    now = pd.Timestamp.now(tz=IST)
+    final_events = []
+    for symbol, direction, stamp_text in final:
+        stamp = _as_ist_timestamp(stamp_text)
+        if stamp is not None:
+            final_events.append((str(symbol), str(direction or '').strip().upper(), stamp))
+    missed = 0
+    for symbol, direction, stamp_text in watch:
+        start = _as_ist_timestamp(stamp_text)
+        if start is None or (now - start).total_seconds() < (int(minutes) + 5) * 60:
+            continue  # allow the full confirmation window plus scan-latency buffer
+        key_symbol = str(symbol)
+        key_direction = str(direction or '').strip().upper()
+        confirmed = any(
+            fsymbol == key_symbol and fdir == key_direction
+            and 0 <= (final_stamp - start).total_seconds() <= int(minutes) * 60
+            for fsymbol, fdir, final_stamp in final_events
+        )
+        if not confirmed:
+            missed += 1
+    return missed
 
 
 def _refresh_live_signal_prices():
@@ -1134,7 +1170,7 @@ def _render_atr_research_summary():
         col.caption(f"PENDING {pending} • EXPIRED {expired} • MISSED {missed} • UNAVAILABLE {unavailable} • LEGACY {legacy}")
     st.dataframe(grouped.rename(columns={"outcome_5m":"5M ATR Result", "outcome_15m":"15M ATR Result", "events":"Event Count"}),
                  hide_index=True, **_stretch())
-    st.caption("Win rate = WIN ÷ (WIN + LOSS). PENDING, EXPIRED, MISSED, UNAVAILABLE and LEGACY_SHARED_TARGET are shown separately and excluded. LEGACY rows were evaluated under the former shared-target experiment. New events use each track's own 1.5R target; same 1M candle touching stop and target is LOSS. Research only — live Stop Loss / Target / Final BUY/SELL are unchanged.")
+    st.caption("Win rate = WIN ÷ (WIN + LOSS). PENDING, EXPIRED, MISSED, UNAVAILABLE and LEGACY_SHARED_TARGET are shown separately and excluded. LEGACY rows were evaluated under the former shared-target experiment. New events use each track's own 1.5R target; same 1M candle touching stop and target is LOSS. The 5M ATR stop is usually tighter and more sensitive to 1M noise; compare it as a separate research experiment, not as proof that the live 15M ATR stop is better or worse. Research only — live Stop Loss / Target / Final BUY/SELL are unchanged.")
 
 
 def _render_live_dashboard_body():
@@ -1185,6 +1221,10 @@ def _render_live_dashboard_body():
     accuracy_types = ["BUY", "SELL"]
     expired_count = int((events["status"].astype(str).str.upper() == "EXPIRED").sum())
     missed_count = int((events["outcome"].astype(str).str.upper() == "MISSED").sum())
+    with _memory_connect() as conn:
+        missed_confirm_count = _count_missed_confirmations(
+            conn, datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds"),
+            minutes=15)
     sweep_watch_count = int(events["signal_type"].astype(str).str.upper().isin(["SWEEP UP", "SWEEP DOWN"]).sum())
     acc_cols = st.columns(2)
     for col, label in zip(acc_cols, accuracy_types):
@@ -1194,7 +1234,7 @@ def _render_live_dashboard_body():
         accuracy = (wins / count * 100.0) if count else 0.0
         col.metric(label, f"{accuracy:.1f}%" if count else "N/A", f"{wins}/{count} WIN")
     expired_pct = (expired_count / len(events) * 100.0) if len(events) else 0.0
-    st.caption(f"Final BUY/SELL accuracy only: exact BUY/SELL event types; WIN ÷ (WIN + LOSS) × 100. EXPIRED: {expired_count} ({expired_pct:.1f}% of tracked events), shown separately and not treated as losses. MISSED: {missed_count} (captured after the outcome had already occurred). Sweep-only WATCH events: {sweep_watch_count} (excluded from accuracy). PENDING, EXPIRED, MISSED and data-missing signals are excluded from the win-rate denominator. Same 1-minute candle touching both Target and Stop Loss is conservatively counted as LOSS.")
+    st.caption(f"Final BUY/SELL accuracy only: exact BUY/SELL event types; WIN ÷ (WIN + LOSS) × 100. EXPIRED: {expired_count} ({expired_pct:.1f}% of tracked events), shown separately and not treated as losses. MISSED trade captures: {missed_count}. MISSED 1H→5M confirmations: {missed_confirm_count} (aged EARLY WATCH rows with no same-symbol/direction Final BUY/SELL within 15 minutes; 5-minute scan-latency buffer). Sweep-only WATCH events: {sweep_watch_count} (excluded from accuracy). PENDING, EXPIRED, MISSED and data-missing signals are excluded from the win-rate denominator. Same 1-minute candle touching both Target and Stop Loss is conservatively counted as LOSS.")
 
     active = events[events["status"] == "ACTIVE"].copy()
     fresh = active[active["_age_min"] <= 5].copy()
@@ -1216,11 +1256,13 @@ def _render_live_dashboard_body():
               "current_price": "Current Price", "outcome": "Result",
               "created_at_ist": "Detected Time (IST)", "status": "Event Status"}
     st.markdown("#### 🔴 LIVE BUY / SELL / SWEEP SIGNALS")
-    live_signal_rows = active[active["signal_type"].astype(str).str.upper().str.contains(
+    live_status = events["status"].astype(str).str.upper().isin(["ACTIVE", "WATCH"])
+    live_type = events["signal_type"].astype(str).str.upper().str.contains(
         r"^(BUY|SELL|SWEEP UP|SWEEP DOWN)", regex=True, na=False
-    )].copy()
+    )
+    live_signal_rows = events[live_status & live_type].copy()
     if live_signal_rows.empty:
-        st.caption("ప్రస్తుతం Active BUY / SELL / SWEEP UP / SWEEP DOWN signals లేవు.")
+        st.caption("ప్రస్తుతం BUY / SELL లేదా WATCH-only SWEEP UP / SWEEP DOWN events లేవు.")
     else:
         st.dataframe(live_signal_rows[display_cols].head(150).rename(columns=labels),
                      hide_index=True, **_stretch())
@@ -4499,15 +4541,7 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         if np.isfinite(comparison_15m_atr) and comparison_15m_atr > 0:
             row["15M ATR Stop Distance % (Active)"] = round(150.0 * comparison_15m_atr / comparison_entry, 3)
 
-    early_signal_text = str(row.get("1H→5M Early Signal", "WAIT") or "WAIT").upper()
-    confirmation_text = str(row.get("1H→5M Confirmation", "") or "").upper()
-    confirmation_reason = str(row.get("1H→5M Reason", "") or "").lower()
-    row["Sweep Seen Confirm Missed"] = (
-        "YES" if early_signal_text.startswith("EARLY")
-        and confirmation_text != "CONFIRMED"
-        and "wait for 5m close" not in confirmation_reason
-        else "NO"
-    )
+    # Confirmation misses are measured from persisted WATCH and Final BUY/SELL ledger events.
     return row
 
 
@@ -4589,6 +4623,9 @@ def _scan_batch(batch, period, include_early=True):
             [original_by_ticker[t] for t in tickers], label
         )
         cached = {ticker: cached.get(original_by_ticker[ticker], pd.DataFrame()) for ticker in tickers}
+        # Common Gate requires 200 completed candles for both 1H and 5M EMA200.
+        # A short 59d 1H cache is not assumed sufficient: force a 180d backfill
+        # whenever the saved 1H history is below 200 completed bars.
         # FIX 2A: a "fresh" 1H cache with <200 bars can never satisfy EMA200 -> force refetch
         stale_tickers = [
             t for t in tickers
@@ -5766,6 +5803,11 @@ def _ensure_patch_tables():
                 conn.execute("ALTER TABLE liquidity_touch_events ADD COLUMN source_timeframe TEXT NOT NULL DEFAULT '15M'")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_liquidity_touch_time ON liquidity_touch_events(signal_time_ist)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_big_move_seen ON big_move_events(last_seen_ist)")
+            # One-time per-process cleanup: legacy sweep observations are WATCH-only, never trades.
+            conn.execute("""UPDATE signal_events
+                SET status='WATCH', outcome='NOT A TRADE', data_status='SWEEP WATCH'
+                WHERE UPPER(signal_type) IN ('SWEEP UP','SWEEP DOWN')
+                  AND (UPPER(status)='ACTIVE' OR UPPER(outcome) IN ('PENDING','ACTIVE'))""")
         _PATCH_TABLES_READY = True
 
 
@@ -6004,7 +6046,7 @@ def _capture_signal_events(result, reference_time=None):
         # confirmed/agent signal. It is WATCH-only and never an accuracy trade.
         early_label = str(row.get("1H→5M Early Signal", "WAIT") or "WAIT").strip().upper()
         early_stamp = _as_ist_timestamp(row.get("1H→5M Early Signal Time (IST)"))
-        if early_label.startswith(("EARLY BUY", "EARLY SELL")) and early_stamp is not None and _is_fresh_signal_time(early_stamp, now=reference_time):
+        if early_label.startswith(("EARLY BUY", "EARLY SELL")) and early_stamp is not None and _is_fresh_signal_time(early_stamp, now=reference_time, max_age_minutes=15):
             early_direction = "UP" if early_label.startswith("EARLY BUY") else "DOWN"
             early_price = _safe_num(row.get("Last Price"), 0.0)
             if early_price > 0:
@@ -6025,7 +6067,12 @@ def _capture_signal_events(result, reference_time=None):
             str(row.get("1H→5M Confirmation", "")).strip().upper() == "CONFIRMED"
         ) else row.get("Signal Time (IST)")
         candle_time = _as_ist_timestamp(event_time_value)
-        if candle_time is None or not _is_fresh_signal_time(candle_time, now=reference_time):
+        # Strict Final BUY/SELL ledger entries use the shorter actionable-entry
+        # window; informational signal types retain the general event window.
+        event_max_age = SIGNAL_MAX_AGE_MINUTES if final_signal in ("BUY", "SELL") else OTHER_EVENT_MAX_AGE_MINUTES
+        if candle_time is None or not _is_fresh_signal_time(
+            candle_time, now=reference_time, max_age_minutes=event_max_age
+        ):
             continue
         price = _safe_num(row.get("Entry Price"), 0.0)
         if price <= 0:
@@ -6397,6 +6444,8 @@ def _refresh_live_liquidity_touches(max_symbols=100):
         checked = 0
         for start in range(0, len(tickers), LIVE_YAHOO_BATCH_SIZE):
             batch = tuple(tickers[start:start + LIVE_YAHOO_BATCH_SIZE])
+            # Isolate pending inserts per Yahoo batch; never leak rows across batches.
+            rows = []
             if not _YF_LOCK.acquire(timeout=3):
                 return {"checked": checked, "new_events": inserted, "error": None, "skipped": True}
             try:
@@ -6409,7 +6458,6 @@ def _refresh_live_liquidity_touches(max_symbols=100):
                 _YF_LOCK.release()
             if not isinstance(data, pd.DataFrame) or data.empty:
                 continue
-            rows = []
             for ticker in batch:
                 frame = _extract_one_ticker(data, ticker)
                 if frame is None or frame.empty or not {"High", "Low", "Close"}.issubset(frame.columns):
@@ -6525,7 +6573,11 @@ def _render_live_liquidity_touch_monitor(refresh_result=None):
     st.caption("Level source = 1H chart swing liquidity. Touch TF = 1M Yahoo candle. Detected Time = app poll చేసిన సమయం; Candle Time = Yahoo 1-minute bar timestamp. ఇది tick-exact alert కాదు.")
 
 def _capture_all_dashboard_events(result, reference_time=None):
-    """One call for every dashboard ledger; stale scans never create fresh live events."""
+    """Capture one scan batch; stale whole-scan captures are skipped.
+
+    The worker captures every healthy batch immediately with its own saved_at
+    timestamp, so a long full-NSE scan does not wait for the final batch.
+    """
     ref = _as_ist_timestamp(reference_time) or pd.Timestamp.now(tz=IST)
     age_seconds = (pd.Timestamp.now(tz=IST) - ref).total_seconds()
     if age_seconds > 20 * 60:
@@ -7002,7 +7054,13 @@ def _render_strategy_shortlist(result):
     out["Trend Alignment"] = trend.loc[ix]
     out["RVOL Used"] = rvol.loc[ix].round(2)
     out["Turnover Cr"] = turnover.loc[ix]
-    out = out.sort_values(["Setup Status", "Shortlist Score /100"], ascending=[True, False]).head(15)
+    # Stable business priority: confirmed entries first, then swept/waiting setups.
+    out["_Setup Priority"] = out["Setup Status"].map({
+        "CONFIRMED — ENTRY READY (PAPER ONLY)": 0,
+        "SWEPT — WAIT 5M CONFIRM": 1,
+    }).fillna(9).astype(int)
+    out = out.sort_values(["_Setup Priority", "Shortlist Score /100"],
+                          ascending=[True, False]).head(15).drop(columns=["_Setup Priority"])
 
     preferred = [
         "Symbol", "Shortlist Direction", "Setup Status", "Shortlist Score /100", "Signal Age (min)",
