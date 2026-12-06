@@ -1,8 +1,11 @@
-# V18 FULL AUDIT PATCH — generated from user-provided 7,287-line source.
-# Follow-up patches 1–4: relaxed Common Gate, nearest swing liquidity, extra holiday loader, time-slot RVOL.
-# Changes are additive/surgical: strict Final Signal remains confirmed-entry-only;
-# PRE-BIG WATCH is represented separately; 1H EMA200 history is warmed; WAIT
-# diagnostic text no longer creates misleading BUY/SELL row styling.
+# NSE AI PRO V18/V20 — STRICT AUDIT + PERFORMANCE FOLLOW-UP PATCHES
+# Preserves the existing scanner architecture, tabs, agents, data sources and ledgers.
+# Includes consistent sweep direction semantics, strict BUY/SELL-only accuracy,
+# explicit EXPIRED tracking, positive 1H/15M trend alignment, wick-based sweep
+# confirmation, nullable 1M RVOL, completed-candle safety delay, and bounded
+# event deduplication with a 15-minute per-symbol/signal-type cooldown.
+# ATR comparison is diagnostic only: live stop/target calculations remain 1.5 x 15M ATR.
+# PRE-BIG, SWEEP and WATCH remain informational and cannot independently create trades.
 """
 AI Multi-Agent Scanner for NSE AI PRO V18 — ADVANCED BIG MOVEMENT
 Yahoo Finance batch edition — advanced movement + false-breakout audit + Live Dashboard.
@@ -220,6 +223,56 @@ def _memory_connect():
                     conn.execute("CREATE INDEX IF NOT EXISTS idx_signal_events_created ON signal_events(created_at_ist)")
                     conn.execute("CREATE INDEX IF NOT EXISTS idx_signal_events_status ON signal_events(status, symbol)")
                     conn.execute("CREATE INDEX IF NOT EXISTS idx_signal_snapshots_event ON signal_price_snapshots(event_id)")
+                    # Research-only comparison: same entry and target, two independent ATR stops.
+                    # This table never changes the live signal_events stop/target or Final BUY/SELL.
+                    conn.execute("""CREATE TABLE IF NOT EXISTS signal_atr_research_outcomes (
+                        event_id INTEGER PRIMARY KEY,
+                        symbol TEXT NOT NULL,
+                        direction TEXT NOT NULL,
+                        entry_price REAL NOT NULL,
+                        signal_time_ist TEXT NOT NULL,
+                        stop_5m REAL,
+                        stop_15m REAL,
+                        shared_target REAL,
+                        outcome_5m TEXT DEFAULT 'PENDING',
+                        outcome_15m TEXT DEFAULT 'PENDING',
+                        outcome_5m_time_ist TEXT,
+                        outcome_15m_time_ist TEXT,
+                        updated_at_ist TEXT NOT NULL,
+                        target_5m REAL,
+                        target_15m REAL,
+                        FOREIGN KEY(event_id) REFERENCES signal_events(event_id)
+                    )""")
+                    # Additive migration: preserve existing research rows and add independent 1.5R targets.
+                    research_columns = {r[1] for r in conn.execute("PRAGMA table_info(signal_atr_research_outcomes)").fetchall()}
+                    added_research_targets = False
+                    for col_name in ("target_5m", "target_15m"):
+                        if col_name not in research_columns:
+                            conn.execute(f"ALTER TABLE signal_atr_research_outcomes ADD COLUMN {col_name} REAL")
+                            added_research_targets = True
+                    if added_research_targets:
+                        # Historical WIN/LOSS/MISSED values used the old shared target; do not
+                        # mislabel them as results from the new independent-target experiment.
+                        conn.execute("""UPDATE signal_atr_research_outcomes SET
+                            outcome_5m=CASE WHEN outcome_5m='PENDING' THEN outcome_5m ELSE 'LEGACY_SHARED_TARGET' END,
+                            outcome_15m=CASE WHEN outcome_15m='PENDING' THEN outcome_15m ELSE 'LEGACY_SHARED_TARGET' END""")
+                    # Backfill legacy research rows from their own stop distance; old shared_target is not reused.
+                    legacy_rows = conn.execute("""SELECT event_id,direction,entry_price,stop_5m,stop_15m,target_5m,target_15m
+                        FROM signal_atr_research_outcomes WHERE target_5m IS NULL OR target_15m IS NULL""").fetchall()
+                    for rid, direction, entry, stop5, stop15, target5, target15 in legacy_rows:
+                        entry = float(entry or 0)
+                        side = str(direction or '').upper()
+                        if entry <= 0:
+                            continue
+                        if target5 is None and stop5 is not None:
+                            risk5 = abs(entry - float(stop5))
+                            target5 = entry + 1.5*risk5 if side == 'UP' else entry - 1.5*risk5
+                        if target15 is None and stop15 is not None:
+                            risk15 = abs(entry - float(stop15))
+                            target15 = entry + 1.5*risk15 if side == 'UP' else entry - 1.5*risk15
+                        conn.execute("UPDATE signal_atr_research_outcomes SET target_5m=?,target_15m=? WHERE event_id=?",
+                                     (target5, target15, rid))
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_atr_research_pending ON signal_atr_research_outcomes(outcome_5m, outcome_15m)")
                     # Separate immutable ledger for liquidity levels and confirmed sweeps.
                     # Kept separate from signal_events so existing Active/Fresh counters do not change.
                     conn.execute("""CREATE TABLE IF NOT EXISTS liquidity_sweep_events (
@@ -487,22 +540,49 @@ def _prune_event_ledgers(signal_days=90, liquidity_days=14):
         conn.execute("DELETE FROM liquidity_touch_events WHERE captured_at_ist<?", (liq_cut,))
 
 
-def _drop_recent_duplicate_events(conn, rows, minutes=60):
-    """Drop same-symbol/same-signal-type events already logged recently or repeated in this batch."""
-    cut = (pd.Timestamp.now(tz=IST) - pd.Timedelta(minutes=minutes)).isoformat(timespec="seconds")
-    seen = {(r[0], r[1]) for r in conn.execute(
-        "SELECT symbol, signal_type FROM signal_events WHERE created_at_ist>=?", (cut,)
-    )}
-    kept = []
-    # Newest signal candle first, so the freshest event wins inside a batch.
-    for r in sorted(rows, key=lambda x: x[6], reverse=True):
-        key = (r[1], r[3])
-        if key in seen:
-            continue
-        seen.add(key)
-        kept.append(r)
-    return kept
+def _drop_recent_duplicate_events(conn, rows, minutes=15):
+    """Deduplicate same-direction events per symbol using the actual signal-candle time.
 
+    Both existing ledger rows and rows in this batch use signal_time_ist (row[6]);
+    created_at_ist is deliberately not used because capture/batch time is not signal time.
+    """
+    if not rows:
+        return []
+    now = pd.Timestamp.now(tz=IST)
+    today_start = now.normalize().isoformat(timespec="seconds")
+    cooldown = max(0, int(minutes))
+
+    # Timestamps are stored as offset-aware IST ISO strings by this application.
+    # Parse them to Timestamp objects before comparison rather than comparing text.
+    existing = conn.execute(
+        "SELECT symbol, direction, signal_time_ist FROM signal_events WHERE signal_time_ist >= ?",
+        (today_start,),
+    ).fetchall()
+    last_seen = {}
+    for symbol, direction, signal_text in existing:
+        stamp = _as_ist_timestamp(signal_text)
+        if stamp is None or not direction:
+            continue
+        key = (str(symbol), str(direction).strip().upper())
+        if key not in last_seen or stamp > last_seen[key]:
+            last_seen[key] = stamp
+
+    kept = []
+    # Oldest signal candle first; BUY/BUY CONFIRMED share UP cooldown, SELL variants share DOWN.
+    def _row_signal_stamp(item):
+        return _as_ist_timestamp(item[6] if len(item) > 6 else None) or now
+
+    for row in sorted(rows, key=_row_signal_stamp):
+        symbol = str(row[1])
+        direction = str(row[4] or "").strip().upper()
+        event_time = _row_signal_stamp(row)
+        key = (symbol, direction)
+        previous = last_seen.get(key)
+        if previous is not None and event_time - previous < pd.Timedelta(minutes=cooldown):
+            continue
+        kept.append(row)
+        last_seen[key] = event_time
+    return kept
 
 
 
@@ -543,9 +623,9 @@ def _capture_liquidity_sweep_events(result, reference_time=None):
                 ("BUY LIQUIDITY", buy_col, buy_time_col, "BUY"),
                 ("SELL LIQUIDITY", sell_col, sell_time_col, "SELL"),
                 # SWEEP UP takes the buy-side liquidity above price.
-                ("SWEEP UP", buy_col, up_time_col, "SELL"),
-                # SWEEP DOWN takes the sell-side liquidity below price.
-                ("SWEEP DOWN", sell_col, down_time_col, "BUY"),
+                ("SWEEP UP", buy_col, up_time_col, "DOWN"),
+                # SWEEP DOWN takes sell-side liquidity and has bullish context.
+                ("SWEEP DOWN", sell_col, down_time_col, "UP"),
             ):
                 if event_type == "SWEEP UP" and str(row.get(up_col, "NO")).upper() != "YES":
                     continue
@@ -694,10 +774,21 @@ def _refresh_live_signal_prices():
     now = datetime.now(IST)
     cutoff = (now - pd.Timedelta(minutes=LIVE_EVENT_MAX_AGE_MINUTES)).isoformat(timespec="seconds")
     with _memory_connect() as conn:
-        active = pd.read_sql_query("""SELECT event_id,symbol,yahoo_symbol,signal_price,signal_time_ist,created_at_ist,direction,stop_price,target_price
-            FROM signal_events WHERE status='ACTIVE' AND created_at_ist>=?
-            ORDER BY created_at_ist DESC""", conn, params=(cutoff,))
+        active = pd.read_sql_query("""SELECT s.event_id,s.symbol,s.yahoo_symbol,s.signal_price,s.signal_time_ist,
+            s.created_at_ist,s.direction,s.stop_price,s.target_price,s.status,
+            r.stop_5m AS research_stop_5m,r.stop_15m AS research_stop_15m,
+            r.target_5m AS research_target_5m,r.target_15m AS research_target_15m,
+            r.outcome_5m AS research_outcome_5m,r.outcome_15m AS research_outcome_15m
+            FROM signal_events s LEFT JOIN signal_atr_research_outcomes r ON r.event_id=s.event_id
+            WHERE ((s.status='ACTIVE') OR (r.outcome_5m='PENDING') OR (r.outcome_15m='PENDING'))
+              AND s.created_at_ist>=?
+            ORDER BY s.created_at_ist DESC""", conn, params=(cutoff,))
         conn.execute("UPDATE signal_events SET status='EXPIRED' WHERE status='ACTIVE' AND created_at_ist<?", (cutoff,))
+        conn.execute("""UPDATE signal_atr_research_outcomes SET
+            outcome_5m=CASE WHEN outcome_5m='PENDING' THEN 'EXPIRED' ELSE outcome_5m END,
+            outcome_15m=CASE WHEN outcome_15m='PENDING' THEN 'EXPIRED' ELSE outcome_15m END,
+            updated_at_ist=? WHERE event_id IN
+            (SELECT event_id FROM signal_events WHERE created_at_ist<?)""", (datetime.now(IST).isoformat(timespec="seconds"), cutoff))
     if active.empty:
         return {"updated": 0, "error": None, "symbols": 0}
 
@@ -769,7 +860,9 @@ def _refresh_live_signal_prices():
                         direction = str(event.get("direction", "")).upper()
                         created = _as_ist_timestamp(event.get("created_at_ist"))
                         signal_stamp = _as_ist_timestamp(event.get("signal_time_ist"))
-                        if signal_stamp is not None and np.isfinite(stop_price) and np.isfinite(target_price):
+                        # Main live outcome remains unchanged and is evaluated only while ACTIVE.
+                        main_status = str(event.get("status", "ACTIVE")).upper()
+                        if main_status == "ACTIVE" and signal_stamp is not None and np.isfinite(stop_price) and np.isfinite(target_price):
                             # Evaluate every completed 1M bar after the signal candle,
                             # including bars before the dashboard captured the event.
                             anchor = signal_stamp
@@ -799,7 +892,42 @@ def _refresh_live_signal_prices():
                             if resolved:
                                 conn.execute("UPDATE signal_events SET outcome=?,status=?,outcome_time_ist=? WHERE event_id=? AND outcome='PENDING'",
                                     (resolved, resolved, resolved_time, event_id))
-                        if created is None:
+                        # Independent research tracks: each ATR stop gets its own 1.5R target.
+                        # Both start from the same entry/time and use completed 1M bars + conservative tie rule.
+                        if signal_stamp is not None:
+                            outcome_prices = prices.iloc[:-1].copy() if len(prices) > 1 else prices.copy()
+                            research_bars = outcome_prices[outcome_prices["time"] >= signal_stamp]
+                            research_specs = (
+                                ("5m", _safe_num(event.get("research_stop_5m"), np.nan),
+                                 _safe_num(event.get("research_target_5m"), np.nan), str(event.get("research_outcome_5m", ""))),
+                                ("15m", _safe_num(event.get("research_stop_15m"), np.nan),
+                                 _safe_num(event.get("research_target_15m"), np.nan), str(event.get("research_outcome_15m", ""))),
+                            )
+                            for tf_label, research_stop, research_target, research_status in research_specs:
+                                if (research_status != "PENDING" or not np.isfinite(research_stop)
+                                        or research_stop <= 0 or not np.isfinite(research_target) or research_target <= 0):
+                                    continue
+                                research_result = None
+                                research_time = None
+                                for _, research_bar in research_bars.iterrows():
+                                    r_hi, r_lo = float(research_bar["high"]), float(research_bar["low"])
+                                    if direction == "UP":
+                                        r_stop_hit, r_target_hit = r_lo <= research_stop, r_hi >= research_target
+                                    else:
+                                        r_stop_hit, r_target_hit = r_hi >= research_stop, r_lo <= research_target
+                                    if r_stop_hit or r_target_hit:
+                                        research_result = "LOSS" if r_stop_hit else "WIN"
+                                        research_time = pd.Timestamp(research_bar["time"]).isoformat(timespec="seconds")
+                                        break
+                                if research_result and created is not None and research_time:
+                                    research_stamp = _as_ist_timestamp(research_time)
+                                    if research_stamp is not None and research_stamp <= created:
+                                        research_result = "MISSED"
+                                    conn.execute(f"""UPDATE signal_atr_research_outcomes SET
+                                        outcome_{tf_label}=?,outcome_{tf_label}_time_ist=?,updated_at_ist=?
+                                        WHERE event_id=? AND outcome_{tf_label}='PENDING'""",
+                                        (research_result, research_time, datetime.now(IST).isoformat(timespec="seconds"), event_id))
+                        if created is None or main_status != "ACTIVE":
                             continue
                         for target in LIVE_TRACKING_MINUTES:
                             target_time = created + pd.Timedelta(minutes=target)
@@ -890,7 +1018,7 @@ def _capture_liq_bigmove_events(result, reference_time=None, max_dist=0.5):
         sweep_time = _as_ist_timestamp(r.get("1H→5M Sweep Candle Time (IST)"))
         confirm_time = _as_ist_timestamp(r.get("1H→5M Confirm Candle Time (IST)"))
         confirmed = t("1H→5M Confirmation") == "CONFIRMED" and t("1H→5M Signal") in ("BUY", "SELL")
-        rvol = _safe_num(r.get("5M RVOL"), 0.0)
+        rvol = _safe_num(r.get("5M RVOL"), _safe_num(r.get("5M RVOL SMA20"), 0.0))
         cand = None
         if confirmed and confirm_time is not None and _candle_is_recent(confirm_time, 15, now=reference_time):
             d = "UP" if t("1H→5M Signal") == "BUY" else "DOWN"
@@ -949,6 +1077,51 @@ def _render_liq_bigmove_dashboard():
     st.caption("Signal Time = సంబంధిత 5M candle close సమయం. ఇవి watch setups; entry కోసం 'SWEEP + 5M CONFIRMED' మరియు Final Signal BUY/SELL చూడండి.")
 
 
+def _render_atr_research_summary():
+    """Show independent 5M-ATR and 15M-ATR research outcomes; never affects live signals."""
+    _ensure_patch_tables()
+    try:
+        with _memory_connect() as conn:
+            grouped = pd.read_sql_query("""SELECT outcome_5m, outcome_15m, COUNT(*) AS events
+                FROM signal_atr_research_outcomes GROUP BY outcome_5m, outcome_15m
+                ORDER BY outcome_5m, outcome_15m""", conn)
+            detail = pd.read_sql_query("""SELECT
+                outcome_5m, COUNT(*) AS events,
+                SUM(CASE WHEN outcome_5m='WIN' THEN 1 ELSE 0 END) AS wins,
+                SUM(CASE WHEN outcome_5m='LOSS' THEN 1 ELSE 0 END) AS losses
+                FROM signal_atr_research_outcomes GROUP BY outcome_5m""", conn)
+            detail15 = pd.read_sql_query("""SELECT
+                outcome_15m, COUNT(*) AS events,
+                SUM(CASE WHEN outcome_15m='WIN' THEN 1 ELSE 0 END) AS wins,
+                SUM(CASE WHEN outcome_15m='LOSS' THEN 1 ELSE 0 END) AS losses
+                FROM signal_atr_research_outcomes GROUP BY outcome_15m""", conn)
+    except Exception as exc:
+        st.caption(f"ATR Research metrics unavailable: {str(exc)[:120]}")
+        return
+    st.markdown("#### 🧪 ATR STOP RESEARCH — INDEPENDENT 1.5R TARGETS")
+    if grouped.empty:
+        st.info("ATR research outcomes ఇంకా లేవు. కొత్త Final BUY/SELL events capture అయిన తర్వాత ఇక్కడ metrics కనిపిస్తాయి.")
+        return
+    def _stats(frame, key):
+        wins = int(pd.to_numeric(frame.get("wins", pd.Series(dtype=float)), errors="coerce").fillna(0).sum())
+        losses = int(pd.to_numeric(frame.get("losses", pd.Series(dtype=float)), errors="coerce").fillna(0).sum())
+        resolved = wins + losses
+        rate = (wins / resolved * 100.0) if resolved else None
+        def count(label):
+            match = frame[frame[key].astype(str).str.upper() == label]
+            return int(match["events"].sum()) if not match.empty else 0
+        return wins, losses, rate, count("PENDING"), count("EXPIRED"), count("MISSED"), count("UNAVAILABLE"), count("LEGACY_SHARED_TARGET")
+    a, b = st.columns(2)
+    for col, frame, key, label in ((a, detail, "outcome_5m", "5M ATR"), (b, detail15, "outcome_15m", "15M ATR")):
+        wins, losses, rate, pending, expired, missed, unavailable, legacy = _stats(frame, key)
+        col.metric(f"{label} Win Rate", f"{rate:.1f}%" if rate is not None else "N/A",
+                   f"{wins} WIN / {losses} LOSS")
+        col.caption(f"PENDING {pending} • EXPIRED {expired} • MISSED {missed} • UNAVAILABLE {unavailable} • LEGACY {legacy}")
+    st.dataframe(grouped.rename(columns={"outcome_5m":"5M ATR Result", "outcome_15m":"15M ATR Result", "events":"Event Count"}),
+                 hide_index=True, **_stretch())
+    st.caption("Win rate = WIN ÷ (WIN + LOSS). PENDING, EXPIRED, MISSED, UNAVAILABLE and LEGACY_SHARED_TARGET are shown separately and excluded. LEGACY rows were evaluated under the former shared-target experiment. New events use each track's own 1.5R target; same 1M candle touching stop and target is LOSS. Research only — live Stop Loss / Target / Final BUY/SELL are unchanged.")
+
+
 def _render_live_dashboard_body():
     """Render dashboard using SQLite; price refresh is throttled by the fragment clock."""
     refresh_result = _refresh_live_signal_prices()
@@ -963,6 +1136,7 @@ def _render_live_dashboard_body():
 
     _render_live_stock_boards()
     _render_pine_15m_liquidity_panel()
+    _render_atr_research_summary()
     if events.empty:
         cols = st.columns(4)
         for col, label in zip(cols, ("Active Signals", "Fresh Signals", "Breakout Events", "Tracked Stocks")):
@@ -993,7 +1167,9 @@ def _render_live_dashboard_body():
     # Historical accuracy uses only resolved WIN/LOSS outcomes; PENDING/EXPIRED are excluded.
     resolved = events[events["outcome"].isin(["WIN", "LOSS"])].copy()
     st.markdown("#### 🎯 LIVE SIGNAL ACCURACY — 1:1.5 RISK / REWARD")
-    accuracy_types = ["BUY", "SELL", "SWEEP UP", "SWEEP DOWN"]
+    accuracy_types = ["BUY", "SELL"]
+    expired_count = int((events["status"].astype(str).str.upper() == "EXPIRED").sum())
+    sweep_watch_count = int(events["signal_type"].astype(str).str.upper().isin(["SWEEP UP", "SWEEP DOWN"]).sum())
     acc_cols = st.columns(4)
     for col, label in zip(acc_cols, accuracy_types):
         subset = resolved[resolved["signal_type"].astype(str).str.upper().str.startswith(label)]
@@ -1001,7 +1177,7 @@ def _render_live_dashboard_body():
         wins = int((subset["outcome"] == "WIN").sum())
         accuracy = (wins / count * 100.0) if count else 0.0
         col.metric(label, f"{accuracy:.1f}%" if count else "N/A", f"{wins}/{count} WIN")
-    st.caption("Accuracy = WIN ÷ (WIN + LOSS) × 100. Pending, expired, MISSED (target or stop already reached before detection) or data-missing signals are not counted. Same 1-minute candle touching both Target and Stop Loss is conservatively counted as LOSS.")
+    st.caption(f"Final BUY/SELL accuracy only: WIN ÷ (WIN + LOSS) × 100. EXPIRED events: {expired_count} (shown separately, not losses). Sweep-only WATCH events: {sweep_watch_count} (excluded from accuracy denominator). PENDING, EXPIRED, MISSED and data-missing signals are not counted. Same 1-minute candle touching both Target and Stop Loss is conservatively counted as LOSS.")
 
     active = events[events["status"] == "ACTIVE"].copy()
     fresh = active[active["_age_min"] <= 5].copy()
@@ -1307,7 +1483,9 @@ def _closed_candles(df, minutes):
     final_partial_60m = (minutes == 60) & (tod == pd.Timedelta(hours=15, minutes=15))
     session_end = out["Time"].dt.normalize() + SESSION_CLOSE
     valid_end = (same_day_end <= session_end) & (~final_partial_60m)
-    completed = same_day_end <= now
+    # Yahoo can update the just-closed bar a few seconds after its nominal end.
+    # Keep a 5-second safety buffer before treating any interval as completed.
+    completed = same_day_end <= (now - pd.Timedelta(seconds=5))
 
     out = out.loc[session_start & session_before_close & valid_end & completed].copy()
     return out.reset_index(drop=True)
@@ -3167,12 +3345,15 @@ def _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0):
             except Exception:
                 return None
 
+        prev_span = max(float(prev["High"]) - float(prev["Low"]), 1e-9)
+        prev_lower_wick = min(float(prev["Open"]), float(prev["Close"])) - float(prev["Low"])
+        prev_upper_wick = float(prev["High"]) - max(float(prev["Open"]), float(prev["Close"]))
         buy_sweep = (np.isfinite(sell_level) and float(prev["Low"]) < sell_level
                      and float(prev["Close"]) > sell_level
-                     and float(prev["Close"]) > float(prev["Open"]))
+                     and prev_lower_wick / prev_span >= 0.30)
         sell_sweep = (np.isfinite(buy_level) and float(prev["High"]) > buy_level
                       and float(prev["Close"]) < buy_level
-                      and float(prev["Close"]) < float(prev["Open"]))
+                      and prev_upper_wick / prev_span >= 0.30)
         if buy_sweep and sell_sweep:
             out["1H→5M Sweep Candle Time (IST)"] = close_time(prev)
             out["1H→5M Liquidity Setup"] = "BOTH-SIDE SWEEP — WAIT"
@@ -3585,10 +3766,6 @@ def _common_indicator_engine(frames):
     bull_1h = c1.iloc[-1] > e1[50].iloc[-1] and e1[50].iloc[-1] > e1[200].iloc[-1] and e1[9].iloc[-1] > e1[21].iloc[-1]
     bear_1h = c1.iloc[-1] < e1[50].iloc[-1] and e1[50].iloc[-1] < e1[200].iloc[-1] and e1[9].iloc[-1] < e1[21].iloc[-1]
     out["1H Common Trend"] = "BULLISH" if bull_1h else "BEARISH" if bear_1h else "MIXED"
-    # Relaxed directional gate: a mixed 1H trend is allowed; only the opposite trend blocks.
-    ok_buy_1h = not bear_1h
-    ok_sell_1h = not bull_1h
-
     # 15M directional structure: last five-bar swing window vs preceding five-bar window.
     m15 = data["15M"]
     if len(m15) < 11:
@@ -3609,8 +3786,14 @@ def _common_indicator_engine(frames):
     bear_15m = c15.iloc[-1] < e15_50.iloc[-1] and e15_9.iloc[-1] < e15_21.iloc[-1] < e15_50.iloc[-1]
     out["15M Common Structure"] = "HH + HL" if bull_structure else "LH + LL" if bear_structure else "MIXED"
     out["15M Common Trend"] = "BULLISH" if bull_15m else "BEARISH" if bear_15m else "MIXED"
+    # A mixed higher-timeframe state may pass only when the other timeframe
+    # provides positive directional alignment; two mixed/neutral frames cannot pass.
+    ok_buy_trend = bool(bull_1h or bull_15m)
+    ok_sell_trend = bool(bear_1h or bear_15m)
     ok_buy_15m = not bear_15m
     ok_sell_15m = not bull_15m
+    ok_buy_1h = not bear_1h
+    ok_sell_1h = not bull_1h
 
     # 5M entry trigger: EMA stack, RSI, ATR, volume and a sweep/reclaim or sweep/rejection.
     m5 = data["5M"]
@@ -3671,12 +3854,13 @@ def _common_indicator_engine(frames):
     )
 
     # Provisional watch: all trend/momentum/volume filters align, but the sweep trigger is still pending.
-    base_buy = ok_buy_1h and ok_buy_15m and ok_buy_struct and bull_ema and np.isfinite(rsi_now) and 45 < rsi_now <= 72 and np.isfinite(rvol) and rvol > 1.0
-    base_sell = ok_sell_1h and ok_sell_15m and ok_sell_struct and bear_ema and np.isfinite(rsi_now) and 28 <= rsi_now < 55 and np.isfinite(rvol) and rvol > 1.0
+    base_buy = ok_buy_trend and ok_buy_1h and ok_buy_15m and ok_buy_struct and bull_ema and np.isfinite(rsi_now) and 45 < rsi_now <= 72 and np.isfinite(rvol) and rvol > 1.0
+    base_sell = ok_sell_trend and ok_sell_1h and ok_sell_15m and ok_sell_struct and bear_ema and np.isfinite(rsi_now) and 28 <= rsi_now < 55 and np.isfinite(rvol) and rvol > 1.0
     out["Common Buy Watch"] = "BUY WATCH — SWEEP PENDING" if base_buy and not bull_sweep else "NO"
     out["Common Sell Watch"] = "SELL WATCH — SWEEP PENDING" if base_sell and not bear_sweep else "NO"
 
     buy_checks = {
+        "At least one of 1H/15M trend positively bullish": ok_buy_trend,
         "1H trend not bearish": ok_buy_1h,
         "15M structure not LH+LL": ok_buy_struct,
         "15M trend not bearish": ok_buy_15m,
@@ -3687,6 +3871,7 @@ def _common_indicator_engine(frames):
         "ATR 14 available": np.isfinite(atr_now) and atr_now > 0,
     }
     sell_checks = {
+        "At least one of 1H/15M trend positively bearish": ok_sell_trend,
         "1H trend not bullish": ok_sell_1h,
         "15M structure not HH+HL": ok_sell_struct,
         "15M trend not bullish": ok_sell_15m,
@@ -3994,6 +4179,11 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         liquidity = _liquidity_levels_and_sweeps(frames.get(tf, pd.DataFrame()), timeframe_minutes=TIMEFRAMES[tf][1])
         for key, value in liquidity.items():
             row[f"{tf} {key}"] = value
+    # Stable 5M RVOL alias consumed by liquidity-touch/event capture and dashboard tables.
+    _rvol_5m_primary = _safe_num(row.get("5M RVOL"), np.nan)
+    if not np.isfinite(_rvol_5m_primary):
+        _rvol_5m_primary = _safe_num(row.get("5M RVOL SMA20"), np.nan)
+    row["5M RVOL"] = round(float(_rvol_5m_primary), 2) if np.isfinite(_rvol_5m_primary) else None
     # 1H defines the liquidity context; completed 5M candles provide the entry confirmation.
     liq_confirmation = _one_hour_liquidity_5m_confirmation(frame_5m, frame_1h, rvol_min=2.0)
     if quality["status"] != "PASS":
@@ -4194,6 +4384,23 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         row["Target 2"] = None
         row["Target 3"] = None
         row["Target Price"] = None
+
+    # Research-only ATR comparison. The active stop remains 1.5 x 15M ATR above.
+    row["5M ATR Stop Alternative (Research)"] = None
+    row["5M ATR Stop Distance % (Research)"] = None
+    row["15M ATR Stop Distance % (Active)"] = None
+    comparison_entry = _safe_num(row.get("Entry Price"), np.nan)
+    comparison_5m_atr = _safe_num(row.get("5M ATR 14"), np.nan)
+    comparison_15m_atr = _safe_num(row.get("15M ATR"), np.nan)
+    comparison_side = str(row.get("Final Signal", "WAIT")).upper()
+    if comparison_side in ("BUY", "SELL") and np.isfinite(comparison_entry) and comparison_entry > 0:
+        if np.isfinite(comparison_5m_atr) and comparison_5m_atr > 0:
+            alt_distance = 1.5 * comparison_5m_atr
+            alt_stop = comparison_entry - alt_distance if comparison_side == "BUY" else comparison_entry + alt_distance
+            row["5M ATR Stop Alternative (Research)"] = round(float(alt_stop), 2)
+            row["5M ATR Stop Distance % (Research)"] = round(100.0 * alt_distance / comparison_entry, 3)
+        if np.isfinite(comparison_15m_atr) and comparison_15m_atr > 0:
+            row["15M ATR Stop Distance % (Active)"] = round(150.0 * comparison_15m_atr / comparison_entry, 3)
 
     return row
 
@@ -5736,6 +5943,38 @@ def _capture_signal_events(result, reference_time=None):
              signal_time_ist,created_at_ist,current_price_time_ist,stop_price,target_price,
              risk_reward,data_status,status,outcome)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,1.5,'WAITING','ACTIVE','PENDING')""", rows)
+        if rows:
+            # Research outcomes are recorded only for actual Final BUY/SELL ledger events.
+            # Same entry and target are used for both stop variants to isolate stop distance.
+            for event_row in rows:
+                event_key, symbol, yahoo_symbol, signal_type, direction, entry, signal_time = event_row[:7]
+                stop_15m = _safe_num(event_row[9], np.nan) if len(event_row) > 9 else np.nan
+                target = _safe_num(event_row[10], np.nan) if len(event_row) > 10 else np.nan
+                source_row = result[result["Symbol"].astype(str).str.strip() == str(symbol)]
+                atr_5m = _safe_num(source_row.iloc[0].get("5M ATR 14"), np.nan) if not source_row.empty else np.nan
+                entry_value = _safe_num(entry, np.nan)
+                stop_5m = (float(entry_value) - 1.5 * atr_5m if direction == "UP" else float(entry_value) + 1.5 * atr_5m) if np.isfinite(atr_5m) and atr_5m > 0 else None
+                stop_15m_value = float(stop_15m) if np.isfinite(stop_15m) and stop_15m > 0 else None
+                if not np.isfinite(entry_value) or entry_value <= 0:
+                    continue
+                # Each stop has its own 1.5R target, isolating complete stop/target systems.
+                target_5m = (entry_value + 1.5 * abs(entry_value - stop_5m) if direction == "UP" else
+                             entry_value - 1.5 * abs(entry_value - stop_5m)) if stop_5m is not None else None
+                target_15m = (entry_value + 1.5 * abs(entry_value - stop_15m_value) if direction == "UP" else
+                              entry_value - 1.5 * abs(entry_value - stop_15m_value)) if stop_15m_value is not None else None
+                target_value = float(target) if np.isfinite(target) and target > 0 else None
+                event = conn.execute("SELECT event_id FROM signal_events WHERE event_key=?", (event_key,)).fetchone()
+                if not event:
+                    continue
+                event_id = int(event[0])
+                status_5m = "PENDING" if stop_5m is not None and target_5m is not None else "UNAVAILABLE"
+                status_15m = "PENDING" if stop_15m_value is not None and target_15m is not None else "UNAVAILABLE"
+                conn.execute("""INSERT OR IGNORE INTO signal_atr_research_outcomes
+                    (event_id,symbol,direction,entry_price,signal_time_ist,stop_5m,stop_15m,shared_target,
+                     outcome_5m,outcome_15m,updated_at_ist,target_5m,target_15m)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (event_id, symbol, direction, float(entry_value), signal_time, stop_5m, stop_15m_value,
+                     target_value, status_5m, status_15m, now_text, target_5m, target_15m))
         if early_watch_rows:
             # WATCH rows are excluded from ACTIVE price tracking and accuracy stats.
             conn.executemany("""INSERT OR IGNORE INTO signal_events
@@ -5979,7 +6218,7 @@ def _capture_liquidity_touch_events(result, reference_time=None):
         high = _safe_num(row.get("5M Candle High"), np.nan)
         low = _safe_num(row.get("5M Candle Low"), np.nan)
         close = _safe_num(row.get("Last Price"), 0.0)
-        rvol = _safe_num(row.get("5M RVOL"), 0.0)
+        rvol = _safe_num(row.get("5M RVOL"), _safe_num(row.get("5M RVOL SMA20"), 0.0))
         if not (np.isfinite(high) and np.isfinite(low) and high >= low and close > 0):
             continue
 
@@ -6139,7 +6378,7 @@ def _refresh_live_liquidity_touches(max_symbols=100):
                         extreme = _safe_num(bar.get(extreme_col), np.nan)
                         event_key = f"{symbol}|{side}|1M|{event_time}|{level:.8f}"
                         rows.append((event_key, symbol, side, "1M", float(level), float(extreme),
-                                     float(high), float(low), 0.0, event_time, detected_at))
+                                     float(high), float(low), None, event_time, detected_at))
                         # One event per symbol/side in this polling pass; avoid minute-by-minute spam.
                         break
             if rows:
@@ -7676,7 +7915,9 @@ def show_ai_multi_agent_scanner(client=None):
         summary_cols = [
             "Symbol", "Final Signal", "Early Watch Signal", "Early Watch Only", "Action Signal", "Breakout Signal", "Multi-TF Breakout", "5M Breakout", "15M Breakout", "1H Breakout", "Breakout Retest", "Breakout Level", "Breakdown Level", "Breakout Reason", "Equal High Liquidity", "Equal Low Liquidity", "Direction Movement", "Signal Time (IST)",
             "5M Candle Close (IST)", "15M Candle Close (IST)", "1H Candle Close (IST)",
-            "Entry Price", "Stop Loss", "15M ATR",
+            "Entry Price", "Stop Loss", "15M ATR", "5M ATR 14",
+            "5M ATR Stop Alternative (Research)", "5M ATR Stop Distance % (Research)",
+            "15M ATR Stop Distance % (Active)",
             "Confirmation Strength %", "Consensus Score",
             "Buy-side Liquidity", "Buy-side Liquidity Time (IST)", "Sell-side Liquidity", "Sell-side Liquidity Time (IST)", "Upside Sweep", "Upside Sweep Time (IST)", "Downside Sweep", "Downside Sweep Time (IST)", "Liquidity Sweep Detail",
             "5M Buy-side Liquidity", "5M Buy-side Liquidity Time (IST)", "5M Sell-side Liquidity", "5M Sell-side Liquidity Time (IST)", "5M Upside Sweep", "5M Upside Sweep Time (IST)", "5M Downside Sweep", "5M Downside Sweep Time (IST)",
@@ -7747,7 +7988,7 @@ def show_ai_multi_agent_scanner(client=None):
         _show_blink_score_table(view[summary_cols].head(300), score_col="Best Stock Score", threshold=80)
 
         st.caption("CSV/Excel include all 51 timeframe-agent outputs, the Real AI Brain fields and the 18th Best Stock Analyst report and each agent reason. 5M PRE-BIG fields are calculated in the core scan; 20M early-movement fields need the optional 1M scan.")
-        st.caption("Signal Time = latest completed 15M candle close (IST). Entry = 5M confirmation close. Stop Loss = 1.5 × 15M ATR; shown only for BUY/SELL and PRE-BIG signals.")
+        st.caption("Signal Time = latest completed 15M candle close (IST). Entry = 5M confirmation close. Active Stop Loss remains 1.5 × 15M ATR. The 5M ATR stop is displayed as a research-only alternative; it does not change live stop/target or event-ledger calculations.")
 
     file_stamp = info.get("file_stamp", datetime.now(IST).strftime("%Y%m%d_%H%M%S"))
     if st.session_state.get("multi_agent_csv"):
