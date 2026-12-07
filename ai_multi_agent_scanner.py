@@ -7077,6 +7077,132 @@ def _render_strategy_shortlist(result):
     )
 
 
+
+# =====================================================================
+# GANN 90/180 REJECTION GALLERY — additive chart-only report
+# Uses saved Yahoo OHLCV candles. Signals are heuristic and informational.
+# =====================================================================
+def _gann_rejection_scan(frame_15m, symbol=""):
+    """Detect a completed-candle rejection near the auto/overridden Gann 90/180 levels."""
+    out = {"Gann Rejection": "NONE", "Gann Rejection Level": np.nan,
+           "Gann Rejection Price": np.nan, "Gann Rejection Reason": "Insufficient candles"}
+    req = {"Time", "Open", "High", "Low", "Close", "Volume"}
+    if not isinstance(frame_15m, pd.DataFrame) or not req.issubset(frame_15m.columns):
+        return out
+    d = frame_15m.sort_values("Time").dropna(subset=["Open", "High", "Low", "Close"]).tail(120).reset_index(drop=True)
+    if len(d) < 40:
+        return out
+    base = _safe_num(GANN_BASE_OVERRIDE.get(str(symbol).upper()), np.nan)
+    base_note = "manual base"
+    if not np.isfinite(base) or base <= 0:
+        base = float(pd.to_numeric(d["Low"], errors="coerce").tail(100).min())
+        base_note = "auto 100-candle low (approximation)"
+    levels = _gann_levels(base, steps_below=2, steps_above=3)
+    if not levels:
+        return out
+    c = d.iloc[-1]
+    op, hi, lo, cl = [float(c[x]) for x in ("Open", "High", "Low", "Close")]
+    vol = float(c["Volume"]) if pd.notna(c["Volume"]) else 0.0
+    vavg = pd.to_numeric(d["Volume"], errors="coerce").tail(20).mean()
+    rvol = vol / vavg if pd.notna(vavg) and vavg > 0 else np.nan
+    body = abs(cl-op)
+    lower_wick = min(op, cl)-lo
+    upper_wick = hi-max(op, cl)
+    price = cl
+    # Choose the nearest valid 90° and 180° level within a 0.35% touch zone.
+    candidates=[]
+    for label, level in levels:
+        deg = label.split("deg")[0]
+        if deg not in ("90", "180") or level <= 0:
+            continue
+        if lo <= level * 1.0035 and hi >= level * 0.9965:
+            candidates.append((abs(price-level)/price, deg, float(level)))
+    if not candidates:
+        out.update({"Gann Rejection Reason": f"No 90°/180° touch on latest 15M candle; base={base:.2f} ({base_note})"})
+        return out
+    _, deg, level = min(candidates)
+    vol_ok = bool(np.isfinite(rvol) and rvol >= 2.0)
+    if deg == "90" and lo <= level and cl > level and lower_wick > max(body, (hi-lo)*0.25):
+        out.update({"Gann Rejection": "90° REJECTION BUY", "Gann Rejection Level": level,
+                    "Gann Rejection Price": cl,
+                    "Gann Rejection Reason": f"90° touch + bullish reclaim + lower wick; RVOL={rvol:.2f}x" if np.isfinite(rvol) else "90° touch + bullish reclaim + lower wick"})
+        if not vol_ok:
+            out["Gann Rejection Reason"] += " (2x volume not confirmed)"
+    elif deg == "180" and hi >= level and cl < level and upper_wick > max(body, (hi-lo)*0.25):
+        out.update({"Gann Rejection": "180° REJECTION SELL", "Gann Rejection Level": level,
+                    "Gann Rejection Price": cl,
+                    "Gann Rejection Reason": f"180° touch + bearish rejection + upper wick; RVOL={rvol:.2f}x" if np.isfinite(rvol) else "180° touch + bearish rejection + upper wick"})
+        if not vol_ok:
+            out["Gann Rejection Reason"] += " (2x volume not confirmed)"
+    else:
+        out["Gann Rejection Reason"] = f"{deg}° touched but candle rejection conditions not met"
+    return out
+
+
+def _render_gann_rejection_gallery(result):
+    """Show all matching 90°/180° stocks together, with selectable OHLCV timeframe."""
+    st.subheader("📐 GANN 90° BUY / 180° SELL — ALL MATCHING STOCK CHARTS")
+    if not isinstance(result, pd.DataFrame) or result.empty or "Yahoo Symbol" not in result.columns:
+        st.info("Run a full scan first. Yahoo ticker mapping is not available yet.")
+        return
+    if st.button("🔄 Refresh Gann Rejection Analysis", key="ma_gann_rejection_refresh"):
+        st.session_state.pop("ma_gann_rejection_sig", None)
+    sig = (str(st.session_state.get("ma_scan_job_id", "")), len(result))
+    if st.session_state.get("ma_gann_rejection_sig") != sig:
+        tickers = result["Yahoo Symbol"].dropna().astype(str).unique().tolist()
+        frames = _load_candle_memory_batch(tickers, "15M")
+        scan_rows=[]
+        for _, row in result.iterrows():
+            ticker = str(row.get("Yahoo Symbol", ""))
+            if not ticker:
+                continue
+            analysis = _gann_rejection_scan(frames.get(ticker), str(row.get("Symbol", "")))
+            scan_rows.append({"Symbol": row.get("Symbol", ticker), "Yahoo Symbol": ticker, **analysis})
+        scan_df = pd.DataFrame(scan_rows)
+        st.session_state["ma_gann_rejection_rows"] = scan_df
+        st.session_state["ma_gann_rejection_sig"] = sig
+    scan_df = st.session_state.get("ma_gann_rejection_rows", pd.DataFrame())
+    if scan_df.empty:
+        st.info("Gann rejection scan has no candle data yet. Run/refresh the Yahoo scan first.")
+        return
+    matches = scan_df[scan_df["Gann Rejection"].isin(["90° REJECTION BUY", "180° REJECTION SELL"])].copy()
+    buy_n = int(matches["Gann Rejection"].eq("90° REJECTION BUY").sum())
+    sell_n = int(matches["Gann Rejection"].eq("180° REJECTION SELL").sum())
+    m1,m2,m3=st.columns(3)
+    m1.metric("90° BUY", buy_n)
+    m2.metric("180° SELL", sell_n)
+    m3.metric("Matched Stocks", len(matches))
+    if matches.empty:
+        st.info("ఈ Scan‌లో తాజా 15M candle ఆధారంగా 90°/180° rejection stock ఏదీ లేదు. Touch మాత్రమే signal కాదు; candle close + wick rejection అవసరం.")
+        return
+    st.dataframe(matches[[c for c in ["Symbol","Gann Rejection","Gann Rejection Level","Gann Rejection Price","Gann Rejection Reason"] if c in matches.columns]], hide_index=True, use_container_width=True)
+    timeframe = st.selectbox("Chart Timeframe", ["5M", "15M", "1H"], index=1, key="ma_gann_gallery_tf")
+    try:
+        import plotly.graph_objects as go
+    except Exception as exc:
+        st.error(f"Plotly chart dependency unavailable: {exc}")
+        return
+    ticker_list = matches["Yahoo Symbol"].astype(str).tolist()
+    candle_map = _load_candle_memory_batch(ticker_list, timeframe)
+    cols = st.columns(2)
+    for idx, (_, match) in enumerate(matches.iterrows()):
+        ticker = str(match["Yahoo Symbol"])
+        frame = candle_map.get(ticker, pd.DataFrame())
+        with cols[idx % 2]:
+            st.markdown(f"**{match['Symbol']} — {match['Gann Rejection']}**")
+            if not isinstance(frame, pd.DataFrame) or len(frame) < 10:
+                st.warning(f"{timeframe} candle data not available for {ticker}. Try 15M or refresh scan.")
+                continue
+            d=frame.tail(80).copy()
+            fig=go.Figure(data=[go.Candlestick(x=d["Time"], open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], name=ticker)])
+            level=_safe_num(match.get("Gann Rejection Level"), np.nan)
+            if np.isfinite(level):
+                fig.add_hline(y=level, line_dash="dash", annotation_text=f"Gann {match['Gann Rejection']} · {level:.2f}")
+            fig.update_layout(height=360, margin=dict(l=8,r=8,t=25,b=8), xaxis_rangeslider_visible=False,
+                              showlegend=False, title=f"{match['Symbol']} · {timeframe}")
+            st.plotly_chart(fig, use_container_width=True, key=f"gann_chart_{timeframe}_{ticker}")
+            st.caption(str(match.get("Gann Rejection Reason", "")))
+
 def show_ai_multi_agent_scanner(client=None):
     """Streamlit page. client is retained for app.py compatibility."""
     st.title("🚀 NSE AI PRO V18 — LIVE MARKET DASHBOARD + SCANNER")
@@ -7733,6 +7859,9 @@ def show_ai_multi_agent_scanner(client=None):
         st.info("Chart Observation columns are not present in scan results. Confirm this updated scanner module is the one imported by app.py, then run a fresh scan.")
 
     _render_strategy_shortlist(result)
+
+    # New additive gallery: all stocks with a current Gann 90°/180° rejection.
+    _render_gann_rejection_gallery(result)
 
     with st.expander("🔎 ADVANCED REPORTS — LIQUIDITY, SWEEPS, AI, BIG MOVE & AGENT DETAILS", expanded=False):
         candle_count, scan_count, memory_symbols = _memory_stats()
