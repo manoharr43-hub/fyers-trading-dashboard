@@ -1770,12 +1770,13 @@ def _liquidity_levels_and_sweeps(df, lookback=30, timeframe_minutes=15):
     }
 
 
-def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=0.15):
-    """Python port of the supplied Pine v6 15M pivot/equal-level/sweep rules.
+def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=0.15, reference_time=None):
+    """Pine-style 15M liquidity engine with today's completed-candle sweeps.
 
-    Input must contain completed 15-minute OHLCV candles. Pivot labels use the
-    pivot candle's opening timestamp; confirmation uses the right-hand candle
-    close timestamp; sweep uses the actual trigger candle close timestamp.
+    Pivot levels may originate on an earlier session and remain valid. Sweep
+    timestamps are emitted only for completed 15M candles dated today (IST).
+    A pivot becomes usable only after its right-hand confirmation candle closes;
+    the same confirmation candle is never reused as a sweep candle.
     """
     empty = {
         "Pine 15M Buy-side Liquidity": None, "Pine 15M Sell-side Liquidity": None,
@@ -1791,18 +1792,34 @@ def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=
     required = {"Time", "Open", "High", "Low", "Close", "Volume"}
     if not isinstance(df, pd.DataFrame) or not required.issubset(df.columns):
         return empty
-    d = df[list(required)].copy()
+
+    now = _as_ist_timestamp(reference_time) or pd.Timestamp.now(tz=IST)
+    today = now.date()
+    d = df[["Time", "Open", "High", "Low", "Close", "Volume"]].copy()
     d["Time"] = pd.to_datetime(d["Time"], errors="coerce")
     for col in ("Open", "High", "Low", "Close", "Volume"):
         d[col] = pd.to_numeric(d[col], errors="coerce")
     d = d.dropna().sort_values("Time").drop_duplicates("Time", keep="last").reset_index(drop=True)
+    if d.empty:
+        return empty
+
+    # Normalize candle timestamps to IST and discard any still-open 15M candle.
+    def as_ist(value):
+        ts = pd.Timestamp(value)
+        return ts.tz_localize(IST) if ts.tzinfo is None else ts.tz_convert(IST)
+
+    d["_time_ist"] = d["Time"].map(as_ist)
+    d["_close_ist"] = d["_time_ist"] + pd.Timedelta(minutes=15)
+    d = d[d["_close_ist"] <= now].reset_index(drop=True)
+    if d.empty:
+        return empty
+
     min_pivot_bars = 2 * pivot_len + 1
     if len(d) < min_pivot_bars:
         out = dict(empty)
         out["Pine 15M Signal Status"] = f"NEED {min_pivot_bars} COMPLETED 15M CANDLES FOR PIVOT; HAVE {len(d)}"
         return out
 
-    # Wilder ATR(14), matching ta.atr(14) rather than a simple rolling range.
     prev_close = d["Close"].shift(1)
     tr = pd.concat([(d["High"]-d["Low"]), (d["High"]-prev_close).abs(),
                     (d["Low"]-prev_close).abs()], axis=1).max(axis=1)
@@ -1811,7 +1828,6 @@ def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=
 
     piv_hi, piv_lo = [], []
     highs, lows = d["High"].to_numpy(float), d["Low"].to_numpy(float)
-    # ta.pivothigh/low(left=pivot_len,right=pivot_len): confirmed only after right bars.
     for center in range(pivot_len, len(d)-pivot_len):
         left_h, right_h = highs[center-pivot_len:center], highs[center+1:center+pivot_len+1]
         left_l, right_l = lows[center-pivot_len:center], lows[center+1:center+pivot_len+1]
@@ -1824,56 +1840,86 @@ def _pine_15m_liquidity_engine(df, pivot_len=5, atr_len=14, equal_atr_tolerance=
     prev_hi = piv_hi[-2] if len(piv_hi) >= 2 else None
     last_lo = piv_lo[-1] if piv_lo else None
     prev_lo = piv_lo[-2] if len(piv_lo) >= 2 else None
+
+    # Replay candles chronologically. Track the latest confirmed, not-yet-swept
+    # pivot on each side so a sweep earlier today is not missed by a later scan.
+    hi_by_confirm = {}
+    lo_by_confirm = {}
+    for p in piv_hi:
+        hi_by_confirm.setdefault(p[2], []).append(p)
+    for p in piv_lo:
+        lo_by_confirm.setdefault(p[2], []).append(p)
+    active_hi = active_lo = None
+    today_buy_sweep = today_sell_sweep = None
+    for i in range(len(d)):
+        # Confirmation candle must have closed before a later candle can sweep it.
+        for p in hi_by_confirm.get(i-1, []):
+            active_hi = {"pivot": p, "used": False}
+        for p in lo_by_confirm.get(i-1, []):
+            active_lo = {"pivot": p, "used": False}
+        row = d.iloc[i]
+        opn_i, high_i, low_i, close_i = (_safe_num(row[k]) for k in ("Open", "High", "Low", "Close"))
+        body_i = abs(close_i-opn_i)
+        upper_i = high_i-max(opn_i, close_i)
+        lower_i = min(opn_i, close_i)-low_i
+        stamp_i = row["_time_ist"]
+        if stamp_i.date() != today:
+            continue
+        if active_hi and not active_hi["used"]:
+            level_hi = active_hi["pivot"][1]
+            if high_i > level_hi and close_i < level_hi and upper_i > body_i:
+                today_buy_sweep = (level_hi, row["_close_ist"])
+                active_hi["used"] = True
+        if active_lo and not active_lo["used"]:
+            level_lo = active_lo["pivot"][1]
+            if low_i < level_lo and close_i > level_lo and lower_i > body_i:
+                today_sell_sweep = (level_lo, row["_close_ist"])
+                active_lo["used"] = True
+
     last = d.iloc[-1]
     opn, high, low, close = (_safe_num(last[k]) for k in ("Open", "High", "Low", "Close"))
-    body = abs(close-opn)
-    upper_wick = high-max(opn, close)
-    lower_wick = min(opn, close)-low
     vol_avg = _safe_num(d["Volume"].iloc[-21:-1].mean(), 0.0) if len(d) >= 21 else 0.0
     candle_vol = _safe_num(last["Volume"], 0.0)
     rvol = candle_vol/vol_avg if vol_avg > 0 else 0.0
 
     def fmt_time(value, close_bar=False):
         try:
-            ts = pd.Timestamp(value)
-            ts = ts.tz_localize(IST) if ts.tzinfo is None else ts.tz_convert(IST)
+            ts = as_ist(value)
             if close_bar:
                 ts += pd.Timedelta(minutes=15)
             return ts.strftime("%Y-%m-%d %H:%M:%S IST")
         except Exception:
             return None
 
-    buy_swept = bool(last_hi and high > last_hi[1] and close < last_hi[1] and upper_wick > body)
-    sell_swept = bool(last_lo and low < last_lo[1] and close > last_lo[1] and lower_wick > body)
-    # Pine equal-level test compares the last two confirmed pivots using current ATR.
+    buy_swept = today_buy_sweep is not None
+    sell_swept = today_sell_sweep is not None
     eq_tol = atr_now * float(equal_atr_tolerance)
     equal_high = bool(last_hi and prev_hi and abs(last_hi[1]-prev_hi[1]) <= eq_tol)
     equal_low = bool(last_lo and prev_lo and abs(last_lo[1]-prev_lo[1]) <= eq_tol)
-
     if buy_swept and sell_swept:
-        detail = "BOTH-SIDE SWEEP — WAIT FOR NEXT CANDLE"
+        detail = "TODAY BOTH-SIDE SWEEP — WAIT FOR NEXT CANDLE"
     elif buy_swept:
-        detail = "BUY-SIDE LIQUIDITY SWEPT — BEARISH REJECTION"
+        detail = "TODAY BUY-SIDE LIQUIDITY SWEPT — BEARISH REJECTION"
     elif sell_swept:
-        detail = "SELL-SIDE LIQUIDITY SWEPT — BULLISH REJECTION"
+        detail = "TODAY SELL-SIDE LIQUIDITY SWEPT — BULLISH REJECTION"
     else:
-        detail = "NO CONFIRMED SWEEP"
+        detail = "NO SWEEP TODAY"
 
     return {
         "Pine 15M Buy-side Liquidity": round(last_hi[1], 2) if last_hi else None,
         "Pine 15M Sell-side Liquidity": round(last_lo[1], 2) if last_lo else None,
-        "Pine 15M Buy Level Time (IST)": fmt_time(d["Time"].iloc[last_hi[0]]) if last_hi else None,
-        "Pine 15M Sell Level Time (IST)": fmt_time(d["Time"].iloc[last_lo[0]]) if last_lo else None,
-        "Pine 15M Buy Pivot Confirmed (IST)": fmt_time(d["Time"].iloc[last_hi[2]], True) if last_hi else None,
-        "Pine 15M Sell Pivot Confirmed (IST)": fmt_time(d["Time"].iloc[last_lo[2]], True) if last_lo else None,
+        "Pine 15M Buy Level Time (IST)": fmt_time(d["_time_ist"].iloc[last_hi[0]]) if last_hi else None,
+        "Pine 15M Sell Level Time (IST)": fmt_time(d["_time_ist"].iloc[last_lo[0]]) if last_lo else None,
+        "Pine 15M Buy Pivot Confirmed (IST)": fmt_time(d["_time_ist"].iloc[last_hi[2]], True) if last_hi else None,
+        "Pine 15M Sell Pivot Confirmed (IST)": fmt_time(d["_time_ist"].iloc[last_lo[2]], True) if last_lo else None,
         "Pine 15M Equal High": "YES" if equal_high else "NO",
         "Pine 15M Equal Low": "YES" if equal_low else "NO",
         "Pine 15M Buy-side Swept": "YES" if buy_swept else "NO",
         "Pine 15M Sell-side Swept": "YES" if sell_swept else "NO",
-        "Pine 15M Buy-side Sweep Time (IST)": fmt_time(last["Time"], True) if buy_swept else None,
-        "Pine 15M Sell-side Sweep Time (IST)": fmt_time(last["Time"], True) if sell_swept else None,
+        "Pine 15M Buy-side Sweep Time (IST)": fmt_time(today_buy_sweep[1]) if today_buy_sweep else None,
+        "Pine 15M Sell-side Sweep Time (IST)": fmt_time(today_sell_sweep[1]) if today_sell_sweep else None,
         "Pine 15M Sweep Detail": detail,
-        "Pine 15M Signal Status": "CONFIRMED SWEEP" if (buy_swept or sell_swept) else "LEVEL WATCH",
+        "Pine 15M Signal Status": "CONFIRMED SWEEP TODAY" if (buy_swept or sell_swept) else "LEVEL WATCH — NO SWEEP TODAY",
         "Pine 15M Candle Volume": round(candle_vol, 2),
         "Pine 15M Average Volume 20": round(vol_avg, 2) if vol_avg > 0 else None,
         "Pine 15M RVOL": round(rvol, 2),
@@ -1909,8 +1955,8 @@ def _capture_pine_15m_liquidity_events(result, reference_time=None):
             event_time = sweep_time if sweep_col else confirmed
             if not np.isfinite(level) or level_time is None or confirmed is None or event_time is None:
                 continue
-            # For a sweep, only persist a fresh candle event; pivot-level history is still retained.
-            if sweep_col and not _is_fresh_signal_time(sweep_time, now=now):
+            # Keep only today's completed 15M sweep events; prior-day liquidity levels remain valid.
+            if sweep_col and (sweep_time is None or sweep_time.date() != now.date()):
                 continue
             key_time = sweep_time.isoformat(timespec="seconds") if sweep_col else level_time.isoformat(timespec="seconds")
             event_key = f"{symbol}|{event_type}|{key_time}|{level:.6f}"
@@ -1935,7 +1981,9 @@ def _render_pine_15m_liquidity_panel():
         with _memory_connect() as conn:
             df = pd.read_sql_query("""SELECT symbol,event_type,direction,level,level_time_ist,
                 confirmed_time_ist,sweep_time_ist,captured_at_ist,status
-                FROM pine_15m_liquidity_events ORDER BY captured_at_ist DESC LIMIT 500""", conn)
+                FROM pine_15m_liquidity_events
+                WHERE event_type NOT LIKE '%SWEEP%' OR substr(sweep_time_ist,1,10)=?
+                ORDER BY captured_at_ist DESC LIMIT 500""", conn, params=(_today_text(),))
     except Exception as exc:
         st.warning(f"15M Liquidity ledger unavailable: {exc}")
         return
@@ -1956,7 +2004,7 @@ def _render_pine_15m_liquidity_panel():
     # The generated display labels above are based on source column names.
     cols = [c for c in cols if c in view.columns]
     st.dataframe(view[cols].head(250), hide_index=True, **_stretch())
-    st.caption("Level Time = pivot candle; Confirmed Time = candle close after 5 right-hand candles; Sweep Time = actual sweep candle close. A level WATCH is not a BUY/SELL entry.")
+    st.caption("Level Time = original pivot candle; Confirmed Time = confirmation candle close; Sweep Time = today's actual completed 15M sweep candle close only. Prior-day liquidity levels may remain active. A level WATCH is not a BUY/SELL entry.")
 
 
 def _breakout_breakdown_signal(df, lookback=20):
