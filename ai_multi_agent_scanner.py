@@ -2159,7 +2159,7 @@ def _cached_candles_are_fresh(frame, minutes, now=None):
         if not _is_market_hours(now.to_pydatetime()):
             return close_time >= (_last_session_close(now, minutes=minutes) - pd.Timedelta(minutes=1))
         age = (now - close_time).total_seconds() / 60.0
-        return -1.0 <= age < float(minutes) + 2.0
+        return -1.0 <= age < float(minutes)
     except Exception:
         return False
 
@@ -7400,22 +7400,24 @@ def _gann_rejection_scan(frame_15m, symbol=""):
 def _render_gann_rejection_gallery(result):
     """Show all matching 90°/180° stocks together, with selectable OHLCV timeframe."""
     st.subheader("📐 GANN 90° BUY / 180° SELL — ALL MATCHING STOCK CHARTS")
-    if not isinstance(result, pd.DataFrame) or result.empty or "Yahoo Symbol" not in result.columns:
-        st.info("Run a full scan first. Yahoo ticker mapping is not available yet.")
+    if not isinstance(result, pd.DataFrame) or result.empty or "Symbol" not in result.columns:
+        st.info("Run a full scan first. Original NSE symbol mapping is not available yet.")
         return
     if st.button("🔄 Refresh Gann Rejection Analysis", key="ma_gann_rejection_refresh"):
         st.session_state.pop("ma_gann_rejection_sig", None)
     sig = (str(st.session_state.get("ma_scan_job_id", "")), len(result))
     if st.session_state.get("ma_gann_rejection_sig") != sig:
-        tickers = result["Yahoo Symbol"].dropna().astype(str).unique().tolist()
-        frames = _load_candle_memory_batch(tickers, "15M")
+        # SQLite candles are keyed by the original NSE symbol, not Yahoo ticker.
+        symbols = result["Symbol"].dropna().astype(str).unique().tolist()
+        frames = _load_candle_memory_batch(symbols, "15M")
         scan_rows=[]
         for _, row in result.iterrows():
-            ticker = str(row.get("Yahoo Symbol", ""))
-            if not ticker:
+            symbol = str(row.get("Symbol", "")).strip()
+            ticker = str(row.get("Yahoo Symbol", "") or "").strip()
+            if not symbol:
                 continue
-            analysis = _gann_rejection_scan(frames.get(ticker), str(row.get("Symbol", "")))
-            scan_rows.append({"Symbol": row.get("Symbol", ticker), "Yahoo Symbol": ticker, **analysis})
+            analysis = _gann_rejection_scan(frames.get(symbol), symbol)
+            scan_rows.append({"Symbol": symbol, "Yahoo Symbol": ticker, **analysis})
         scan_df = pd.DataFrame(scan_rows)
         st.session_state["ma_gann_rejection_rows"] = scan_df
         st.session_state["ma_gann_rejection_sig"] = sig
@@ -7440,25 +7442,25 @@ def _render_gann_rejection_gallery(result):
     except Exception as exc:
         st.error(f"Plotly chart dependency unavailable: {exc}")
         return
-    ticker_list = matches["Yahoo Symbol"].astype(str).tolist()
-    candle_map = _load_candle_memory_batch(ticker_list, timeframe)
+    symbol_list = matches["Symbol"].astype(str).tolist()
+    candle_map = _load_candle_memory_batch(symbol_list, timeframe)
     cols = st.columns(2)
     for idx, (_, match) in enumerate(matches.iterrows()):
-        ticker = str(match["Yahoo Symbol"])
-        frame = candle_map.get(ticker, pd.DataFrame())
+        symbol = str(match["Symbol"])
+        frame = candle_map.get(symbol, pd.DataFrame())
         with cols[idx % 2]:
-            st.markdown(f"**{match['Symbol']} — {match['Gann Rejection']}**")
+            st.markdown(f"**{symbol} — {match['Gann Rejection']}**")
             if not isinstance(frame, pd.DataFrame) or len(frame) < 10:
-                st.warning(f"{timeframe} candle data not available for {ticker}. Try 15M or refresh scan.")
+                st.warning(f"{timeframe} candle data not available for {symbol}. Try 15M or refresh scan.")
                 continue
             d=frame.tail(80).copy()
-            fig=go.Figure(data=[go.Candlestick(x=d["Time"], open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], name=ticker)])
+            fig=go.Figure(data=[go.Candlestick(x=d["Time"], open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"], name=symbol)])
             level=_safe_num(match.get("Gann Rejection Level"), np.nan)
             if np.isfinite(level):
                 fig.add_hline(y=level, line_dash="dash", annotation_text=f"Gann {match['Gann Rejection']} · {level:.2f}")
             fig.update_layout(height=360, margin=dict(l=8,r=8,t=25,b=8), xaxis_rangeslider_visible=False,
-                              showlegend=False, title=f"{match['Symbol']} · {timeframe}")
-            st.plotly_chart(fig, use_container_width=True, key=f"gann_chart_{timeframe}_{ticker}")
+                              showlegend=False, title=f"{symbol} · {timeframe}")
+            st.plotly_chart(fig, use_container_width=True, key=f"gann_chart_{timeframe}_{symbol}")
             st.caption(str(match.get("Gann Rejection Reason", "")))
 
 def show_ai_multi_agent_scanner(client=None):
