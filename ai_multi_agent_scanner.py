@@ -4888,7 +4888,9 @@ def _scan_batch(batch, period, include_early=True):
         stale_tickers = [
             t for t in tickers
             if (not _cached_candles_are_fresh(cached[t], minutes))
-            or (label == "1H" and len(cached[t]) < 200)
+            # A newly listed stock may never reach 200 hourly bars.
+            # Backfill it once when empty, but do not download 180d on every scan.
+            or (label == "1H" and cached[t].empty)
         ]
         # Only request symbols whose saved candle set is stale or missing. This is
         # faster than downloading a 2-day overlap for every stock on every scan.
@@ -4899,8 +4901,8 @@ def _scan_batch(batch, period, include_early=True):
             for ticker in stale_tickers:
                 # Common gate uses 1H EMA200. A recently refreshed but legacy
                 # 30d cache is still inadequate; force a long-history backfill.
-                if label == "1H" and len(cached[ticker]) < 200:
-                    required_period = "180d"  # FIX 2B: Yahoo 60m supports up to ~730d
+                if label == "1H" and cached[ticker].empty:
+                    required_period = "180d"  # Initial hourly warm-up only; do not repeat for short-history listings
                 else:
                     required_period = _cache_gap_fetch_period(cached[ticker], period)
                 period_groups.setdefault(required_period, []).append(ticker)
@@ -5704,6 +5706,159 @@ def _apply_real_ai_brain(result):
     return result
 
 
+
+def _build_ai_total_top5(result, limit=5):
+    """
+    Read-only composite ranking across the scanner's existing AI/technical reports.
+    If the supervised model is not trained, ranks using available technical reports
+    and labels the basis explicitly; it never fabricates AI model estimates.
+    """
+    columns = [
+        "AI Total Rank", "Symbol", "AI Total Score /100", "AI Report Direction",
+        "AI Report Status", "AI Model Status", "AI Direction",
+        "AI Up Model Estimate %", "AI Down Model Estimate %",
+        "Best Stock Score", "Confirmation Strength %", "20M Pre-Move Score",
+        "Big Move V2 Score", "Direction Score", "Final Signal", "Action Signal",
+        "Common Gate Status", "1H→5M Confirmation", "Last Price",
+        "Entry Price", "Stop Loss", "Target 1", "Signal Time (IST)",
+        "Best Stock Reason", "Prediction Reason",
+    ]
+    if not isinstance(result, pd.DataFrame) or result.empty:
+        return pd.DataFrame(columns=columns)
+
+    d = result.copy()
+
+    def numeric(names, default=0.0):
+        for name in names:
+            if name in d.columns:
+                return pd.to_numeric(d[name], errors="coerce").fillna(default)
+        return pd.Series(default, index=d.index, dtype=float)
+
+    def text_col(names, default=""):
+        for name in names:
+            if name in d.columns:
+                return d[name].fillna(default).astype(str).str.strip()
+        return pd.Series(default, index=d.index, dtype=str)
+
+    # Exclude rows that the existing Data Quality gate explicitly rejected.
+    quality = text_col(["Data Quality"], "PASS").str.upper()
+    d = d.loc[~quality.isin(["FAIL", "REJECT", "INVALID"])].copy()
+    if d.empty:
+        return pd.DataFrame(columns=columns)
+
+    # Rebuild aligned series after filtering.
+    def n(names, default=0.0):
+        for name in names:
+            if name in d.columns:
+                return pd.to_numeric(d[name], errors="coerce").fillna(default)
+        return pd.Series(default, index=d.index, dtype=float)
+
+    def t(names, default=""):
+        for name in names:
+            if name in d.columns:
+                return d[name].fillna(default).astype(str).str.strip()
+        return pd.Series(default, index=d.index, dtype=str)
+
+    best_score = n(["Best Stock Score"]).clip(0, 100)
+    confirmation = n(["Confirmation Strength %"]).clip(0, 100)
+    premove = n(["20M Pre-Move Score", "Big Move V2 Score", "Big Move Score"]).clip(0, 100)
+    pa_score = n(["Direction Score", "15M PA Direction Score", "5M PA Direction Score"]).clip(0, 100)
+
+    ai_status = t(["AI Model Status"], "NOT TRAINED").str.upper()
+    ai_up = n(["AI Up Model Estimate %"])
+    ai_down = n(["AI Down Model Estimate %"])
+    ai_side = n(["AI Sideways Model Estimate %"])
+    ai_direction = t(["AI Direction"], "NOT TRAINED").str.upper()
+    ai_trained = ai_status.eq("TRAINED") & ai_direction.isin(["UP", "DOWN", "SIDEWAYS"])
+    ai_confidence = pd.concat([ai_up, ai_down, ai_side], axis=1).max(axis=1).clip(0, 100)
+
+    # Technical direction fallback when the supervised ML model is unavailable.
+    final_signal = t(["Final Signal"], "WAIT").str.upper()
+    action_signal = t(["Action Signal"], "WAIT").str.upper()
+
+    def normalize_direction(value):
+        value = str(value).upper().strip()
+        if value.startswith(("BUY", "UP", "BULL")):
+            return "UP"
+        if value.startswith(("SELL", "DOWN", "BEAR")):
+            return "DOWN"
+        return "SIDEWAYS"
+
+    # Try each existing technical report field until a directional result is found.
+    tech_dir = pd.Series("SIDEWAYS", index=d.index, dtype=str)
+    for direction_col in (
+        "Price Direction", "PA Direction", "15M PA Direction",
+        "Direction Movement", "Big Move V2 Direction", "Big Move Direction",
+    ):
+        if direction_col in d.columns:
+            candidate = d[direction_col].fillna("SIDEWAYS").astype(str).map(normalize_direction)
+            tech_dir = tech_dir.where(tech_dir.ne("SIDEWAYS"), candidate)
+    fallback_signal_dir = final_signal.map(normalize_direction)
+    tech_dir = tech_dir.where(tech_dir.ne("SIDEWAYS"), fallback_signal_dir)
+    report_direction = ai_direction.where(ai_trained, tech_dir)
+    report_direction = report_direction.where(report_direction.isin(["UP", "DOWN"]), "SIDEWAYS")
+
+    # Use only existing report fields; missing components are omitted and weights
+    # are renormalized so an untrained model does not create fake AI confidence.
+    parts = [
+        ("best", best_score, 0.30),
+        ("confirmation", confirmation, 0.20),
+        ("premove", premove, 0.15),
+        ("price_action", pa_score, 0.10),
+    ]
+    raw_score = sum(series * weight for _, series, weight in parts)
+    total_weight = sum(weight for _, _, weight in parts)
+
+    if bool(ai_trained.any()):
+        # Per-row AI contribution is zero for rows with no valid model estimate.
+        raw_score = raw_score + ai_confidence.where(ai_trained, 0.0) * 0.20
+        total_weight = total_weight + ai_trained.astype(float) * 0.20
+
+    gate = t(["Common Gate Status"], "UNKNOWN").str.upper()
+    liquidity_confirm = t(["1H→5M Confirmation"], "NOT CONFIRMED").str.upper()
+    confirmed_bonus = (
+        gate.eq("PASS") | liquidity_confirm.eq("CONFIRMED")
+    ).astype(float) * 100.0
+    raw_score = raw_score + confirmed_bonus * 0.05
+    total_weight = total_weight + 0.05
+
+    denominator = (
+        total_weight if isinstance(total_weight, pd.Series)
+        else pd.Series(float(total_weight), index=d.index, dtype=float)
+    )
+    d["AI Total Score /100"] = (raw_score / denominator.replace(0, np.nan)).fillna(0).clip(0, 100).round(1)
+    d["AI Report Direction"] = report_direction
+    aligned = ai_trained & ai_direction.eq(tech_dir)
+    d["AI Report Status"] = np.select(
+        [
+            ai_trained & aligned & ai_direction.isin(["UP", "DOWN"]),
+            ai_trained & ~aligned,
+            ~ai_trained,
+        ],
+        [
+            "AI + TECHNICAL ALIGNED",
+            "AI / TECHNICAL DIVERGENCE",
+            "TECHNICAL RANK — AI MODEL NOT TRAINED",
+        ],
+        default="SIDEWAYS / WAIT"
+    )
+    d["AI Total Rank"] = d["AI Total Score /100"].rank(method="first", ascending=False).astype(int)
+
+    # Show the AI Brain's signal and existing trade-plan fields, without changing them.
+    for col in columns:
+        if col not in d.columns:
+            if col in ("AI Total Rank", "AI Total Score /100"):
+                continue
+            d[col] = np.nan
+
+    out = d.sort_values(
+        ["AI Total Score /100", "Best Stock Score", "Confirmation Strength %"],
+        ascending=[False, False, False],
+        na_position="last"
+    ).head(max(1, int(limit))).copy()
+    out["AI Total Rank"] = range(1, len(out) + 1)
+    return out[[c for c in columns if c in out.columns]]
+
 def _build_excel(result, stamp):
     """Build the complete dashboard + scanner workbook from the current result DataFrame."""
     try:
@@ -5749,6 +5904,12 @@ def _build_excel(result, stamp):
             top[top_cols].head(15).to_excel(
                 writer, index=False, sheet_name="Dashboard", startrow=len(dash_rows)+1
             )
+
+            # Dedicated all-report composite ranking (read-only; does not change signals).
+            ai_top5 = _build_ai_total_top5(result, limit=5)
+            if ai_top5.empty:
+                ai_top5 = pd.DataFrame({"Status": ["No valid scanner rows for AI total ranking"]})
+            ai_top5.to_excel(writer, index=False, sheet_name="AI_TOP_5")
 
             # Focused signal sheets. Existing full AI Scanner and Dashboard remain intact.
             def _write_filtered_sheet(sheet_name, frame):
@@ -7488,7 +7649,7 @@ def show_ai_multi_agent_scanner(client=None):
     with c1:
         universe = st.selectbox("Universe", ["Both (NSE + F&O)", "F&O Stocks", "NSE Equity"], key="ma_universe")
     with c2:
-        batch_size = st.selectbox("Batch size", [10, 25, 50, 75, 100], index=2, key="ma_batch_size_v18", help="50 is the balanced default for full NSE scans. Use 10/25 if Yahoo rate-limits; use 75/100 only if your connection and Yahoo responses remain stable. Completed batches are checkpointed and can resume.")
+        batch_size = st.selectbox("Batch size", [10, 25, 50, 75, 100], index=3, key="ma_batch_size_v18", help="75 is the faster balanced default. Use 25/50 if Yahoo rate-limits; use 100 only if Yahoo responses remain stable. Completed batches are checkpointed and can resume.")
     with c3:
         st.metric("Analysis", "17 Agents + ML Brain")
 
@@ -7718,7 +7879,7 @@ def show_ai_multi_agent_scanner(client=None):
         if job["status"] == "RUNNING":
             _scan_job_start_worker(job_id)
         if hasattr(st, "fragment"):
-            @st.fragment(run_every="1s")
+            @st.fragment(run_every="5s")
             def _scan_job_monitor():
                 current = _scan_job_get(job_id)
                 if not current:
@@ -7731,10 +7892,42 @@ def show_ai_multi_agent_scanner(client=None):
                     f"Status: {current['status']} • Job: {job_id[:8]} • "
                     "F&O priority order preserved; finished batches saved to SQLite."
                 )
+
+                # Live AI shortlist: rank only completed, checkpointed scanner rows.
+                # It refreshes while the remaining universe continues scanning.
+                try:
+                    _partial_rows = _scan_job_load_rows(job_id)
+                    if _partial_rows:
+                        _partial_df = pd.DataFrame(_partial_rows)
+                        _partial_df = _apply_real_ai_brain(_partial_df)
+                        _partial_top5 = _build_ai_total_top5(_partial_df, limit=5)
+                        if not _partial_top5.empty:
+                            st.markdown("#### 🏆 LIVE AI REPORT — PROVISIONAL BEST 5")
+                            _live_cols = [
+                                "AI Total Rank", "Symbol", "AI Total Score /100",
+                                "AI Report Direction", "AI Report Status",
+                                "AI Model Status", "Best Stock Score",
+                                "Confirmation Strength %", "Final Signal",
+                                "Action Signal", "Last Price", "Entry Price",
+                                "Stop Loss", "Target 1",
+                            ]
+                            _live_cols = [c for c in _live_cols if c in _partial_top5.columns]
+                            st.dataframe(
+                                _partial_top5[_live_cols],
+                                hide_index=True,
+                                **_stretch(),
+                            )
+                            st.caption(
+                                f"Provisional ranking from {len(_partial_df):,} completed stocks. "
+                                "Best 5 may change as more F&O/NSE stocks finish scanning."
+                            )
+                except Exception as _live_rank_exc:
+                    st.caption(f"Live AI shortlist will refresh after the next saved batch: {str(_live_rank_exc)[:120]}")
+
                 if current["status"] == "PAUSED":
                     st.error(f"Scan paused: {current.get('error') or 'Unknown worker error'}. Press RESUME / CONTINUE SCAN.")
                 elif current["status"] == "DONE":
-                    st.success("Technical scan completed. Preparing the existing reports…")
+                    st.success("Technical scan completed. Preparing the final AI Best 5 report…")
                     st.rerun(scope="app")
             _scan_job_monitor()
         else:
@@ -8268,6 +8461,33 @@ def show_ai_multi_agent_scanner(client=None):
                 str(st.session_state.get("ma_real_ai_train_error") or "training data not available") +
                 " Collect more completed 5M candle history and press TRAIN / REFRESH."
             )
+
+        # AI TOTAL REPORT — top five across all current scanner report layers.
+        st.subheader("🏆 AI TOTAL REPORT — BEST 5 STOCKS")
+        ai_top5_view = _build_ai_total_top5(result, limit=5)
+        if not ai_top5_view.empty:
+            display_cols = [
+                "AI Total Rank", "Symbol", "AI Total Score /100", "AI Report Direction",
+                "AI Report Status", "AI Model Status", "AI Direction",
+                "Best Stock Score", "Confirmation Strength %", "20M Pre-Move Score",
+                "Direction Score", "Final Signal", "Action Signal", "Common Gate Status",
+                "1H→5M Confirmation", "Last Price", "Entry Price", "Stop Loss",
+                "Target 1", "Signal Time (IST)",
+            ]
+            display_cols = [c for c in display_cols if c in ai_top5_view.columns]
+            st.dataframe(ai_top5_view[display_cols], hide_index=True, **_stretch())
+            if not ai_top5_view["AI Model Status"].astype(str).str.upper().eq("TRAINED").all():
+                st.info(
+                    "REAL AI BRAIN is NOT TRAINED for every row. This Top 5 is a transparent "
+                    "technical multi-agent composite ranking; AI model estimates are not invented. "
+                    "Train the model after enough completed 5M candle history is saved."
+                )
+            st.caption(
+                "AI Total Score /100 is a ranking score, not a probability or guaranteed return. "
+                "This report is read-only and does not modify Final Signal, Action Signal, entry or stop."
+            )
+        else:
+            st.info("Valid scanner rows లేవు. Scan complete అయ్యాక AI Total Best 5 report కనిపిస్తుంది.")
 
         # The worker captures each healthy batch. Only run a final capture on the
         # scan-completion turn; widget reruns must not rebuild event ledgers.
