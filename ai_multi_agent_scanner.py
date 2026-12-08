@@ -4207,6 +4207,209 @@ def _chart_observation(frame_15m, row=None, recent=8):
         return out
 
 
+
+def _ob_rejection_price_action(frame, timeframe="15M"):
+    """Detect completed-candle OB retests and top/bottom price rejection.
+
+    This is an additive research layer. It does not alter the existing 17-agent
+    signals, Final Signal, Action Signal, entry, stop-loss, or target logic.
+    Strength values are heuristic scores, not probabilities.
+    """
+    empty = {
+        "Bullish OB Zone": "NONE",
+        "Bearish OB Zone": "NONE",
+        "OB Status": "NO ACTIVE RETEST",
+        "Top Rejection": "NO",
+        "Bottom Rejection": "NO",
+        "Rejection Strength": 0,
+        "PA Direction": "SIDEWAYS",
+        "PA Direction Score": 0,
+        "PA Reason": "Insufficient completed candles",
+    }
+    required = {"Open", "High", "Low", "Close", "Volume"}
+    if not isinstance(frame, pd.DataFrame) or frame.empty or not required.issubset(frame.columns):
+        return empty.copy()
+
+    d = frame.copy()
+    if "Time" in d.columns:
+        d["Time"] = pd.to_datetime(d["Time"], errors="coerce")
+        d = d.dropna(subset=["Time"]).sort_values("Time")
+        d = d.drop_duplicates("Time", keep="last")
+    for col in required:
+        d[col] = pd.to_numeric(d[col], errors="coerce")
+    d = d.dropna(subset=list(required)).reset_index(drop=True)
+    if len(d) < 30:
+        result = empty.copy()
+        result["PA Reason"] = f"Need 30 completed {timeframe} candles; have {len(d)}"
+        return result
+
+    o = d["Open"].to_numpy(dtype=float)
+    h = d["High"].to_numpy(dtype=float)
+    l = d["Low"].to_numpy(dtype=float)
+    c = d["Close"].to_numpy(dtype=float)
+    v = d["Volume"].to_numpy(dtype=float)
+    op, hi, lo, cl = float(o[-1]), float(h[-1]), float(l[-1]), float(c[-1])
+    if cl <= 0 or hi <= lo:
+        return empty.copy()
+
+    body = abs(cl - op)
+    candle_range = max(hi - lo, 1e-9)
+    upper_wick = max(0.0, hi - max(op, cl))
+    lower_wick = max(0.0, min(op, cl) - lo)
+
+    previous_close = np.roll(c, 1)
+    previous_close[0] = c[0]
+    true_range = np.maximum(h - l, np.maximum(np.abs(h - previous_close), np.abs(l - previous_close)))
+    atr = float(np.nanmean(true_range[-14:]))
+    if not np.isfinite(atr) or atr <= 0:
+        atr = candle_range
+
+    avg_volume = float(np.nanmean(v[-21:-1]))
+    rvol = float(v[-1] / avg_volume) if avg_volume > 0 else 0.0
+
+    # Search only prior completed candles. The latest candle is the retest/trigger,
+    # not an OB candidate. The most recent opposing candle followed by displacement
+    # is selected; no future candles beyond the current dataframe are accessed.
+    start = max(0, len(d) - 21)
+    bullish_ob = None
+    bearish_ob = None
+    for idx in range(len(d) - 2, start - 1, -1):
+        later_closes = c[idx + 1:]
+        if bullish_ob is None and o[idx] > c[idx] and np.nanmax(later_closes) > h[idx]:
+            bullish_ob = (float(l[idx]), float(h[idx]))
+        if bearish_ob is None and c[idx] > o[idx] and np.nanmin(later_closes) < l[idx]:
+            bearish_ob = (float(l[idx]), float(h[idx]))
+        if bullish_ob is not None and bearish_ob is not None:
+            break
+
+    bullish_text = f"{bullish_ob[0]:.2f} - {bullish_ob[1]:.2f}" if bullish_ob else "NONE"
+    bearish_text = f"{bearish_ob[0]:.2f} - {bearish_ob[1]:.2f}" if bearish_ob else "NONE"
+
+    bull_touch = bullish_ob is not None and lo <= bullish_ob[1] and hi >= bullish_ob[0]
+    bear_touch = bearish_ob is not None and hi >= bearish_ob[0] and lo <= bearish_ob[1]
+    bull_broken = bullish_ob is not None and cl < bullish_ob[0]
+    bear_broken = bearish_ob is not None and cl > bearish_ob[1]
+    bull_retest = bool(bull_touch and cl > op and cl >= bullish_ob[0])
+    bear_retest = bool(bear_touch and cl < op and cl <= bearish_ob[1])
+
+    if bull_retest and bear_retest:
+        ob_status = "CONFLICTING OB — WAIT"
+    elif bull_retest:
+        ob_status = "BULLISH OB RETEST"
+    elif bear_retest:
+        ob_status = "BEARISH OB RETEST"
+    elif bull_broken:
+        ob_status = "BULLISH OB BROKEN"
+    elif bear_broken:
+        ob_status = "BEARISH OB BROKEN"
+    elif bull_touch or bear_touch:
+        ob_status = "OB TOUCH — WAIT"
+    else:
+        ob_status = "NO ACTIVE RETEST"
+
+    # Prior 20 completed candles define local resistance/support. The current
+    # candle must wick through/near the level and close back inside it.
+    resistance = float(np.nanmax(h[-21:-1]))
+    support = float(np.nanmin(l[-21:-1]))
+    tolerance = max(atr * 0.25, cl * 0.001)
+    top_rejection = bool(
+        hi >= resistance - tolerance and cl < resistance and cl < op
+        and upper_wick >= max(body * 1.2, candle_range * 0.30)
+    )
+    bottom_rejection = bool(
+        lo <= support + tolerance and cl > support and cl > op
+        and lower_wick >= max(body * 1.2, candle_range * 0.30)
+    )
+
+    up_score = 35 if bull_retest else 0
+    down_score = 35 if bear_retest else 0
+    reasons = []
+    if bull_retest:
+        reasons.append("Bullish OB retest")
+    if bear_retest:
+        reasons.append("Bearish OB retest")
+    if bottom_rejection:
+        up_score += 35
+        reasons.append("Bottom price rejection")
+    if top_rejection:
+        down_score += 35
+        reasons.append("Top price rejection")
+    if bottom_rejection and rvol >= 1.5:
+        up_score += 10
+        reasons.append("Bottom rejection RVOL confirmed")
+    if top_rejection and rvol >= 1.5:
+        down_score += 10
+        reasons.append("Top rejection RVOL confirmed")
+
+    up_score = min(100, up_score)
+    down_score = min(100, down_score)
+    if up_score >= 35 and down_score >= 35:
+        direction = "SIDEWAYS"
+        score = max(up_score, down_score)
+        reasons.append("Conflicting bullish and bearish evidence")
+    elif up_score >= 35:
+        direction, score = "UP", up_score
+    elif down_score >= 35:
+        direction, score = "DOWN", down_score
+    else:
+        direction, score = "SIDEWAYS", 0
+        reasons.append("No qualifying OB retest or rejection")
+
+    return {
+        "Bullish OB Zone": bullish_text,
+        "Bearish OB Zone": bearish_text,
+        "OB Status": ob_status,
+        "Top Rejection": "YES" if top_rejection else "NO",
+        "Bottom Rejection": "YES" if bottom_rejection else "NO",
+        "Rejection Strength": max(up_score, down_score),
+        "PA Direction": direction,
+        "PA Direction Score": int(score),
+        "PA Reason": "; ".join(reasons),
+    }
+
+
+def _combine_price_action_direction(row):
+    """Combine 1H context, 15M confirmation and 5M trigger as an additive view."""
+    weights = {"1H": 0.35, "15M": 0.40, "5M": 0.25}
+    up_score = 0.0
+    down_score = 0.0
+    directions = {}
+    reasons = []
+    for tf, weight in weights.items():
+        direction = str(row.get(f"{tf} PA Direction", "SIDEWAYS") or "SIDEWAYS").upper()
+        score = max(0.0, min(100.0, _safe_num(row.get(f"{tf} PA Direction Score"), 0.0)))
+        directions[tf] = direction
+        if direction == "UP":
+            up_score += weight * score
+        elif direction == "DOWN":
+            down_score += weight * score
+        reason = str(row.get(f"{tf} PA Reason", "") or "").strip()
+        if reason and reason != "Insufficient completed candles":
+            reasons.append(f"{tf}: {reason}")
+
+    difference = up_score - down_score
+    if up_score >= 45 and difference >= 15:
+        direction, strength = "UP", round(up_score)
+    elif down_score >= 45 and difference <= -15:
+        direction, strength = "DOWN", round(down_score)
+    else:
+        direction, strength = "SIDEWAYS", round(max(up_score, down_score))
+
+    aligned = all(directions[tf] == direction for tf in ("1H", "15M", "5M"))
+    if direction == "SIDEWAYS":
+        status = "WAIT"
+    elif aligned and strength >= 60:
+        status = "CONFIRMED"
+    else:
+        status = "WATCH"
+
+    return {
+        "Price Direction": direction,
+        "Direction Score": int(strength),
+        "Prediction Status": status,
+        "Prediction Reason": " | ".join(reasons) if reasons else "Insufficient price-action confirmation",
+    }
+
 def _make_result_row(symbol, yahoo_symbol, payload):
     frames = payload.get("frames", {})
     quality = _data_quality_gate(frames)
@@ -4313,6 +4516,13 @@ def _make_result_row(symbol, yahoo_symbol, payload):
         "Regime BB Width %": regime["bb_width_pct"],
         "Regime Reason": regime["reason"],
     }
+    # ADDITIVE PRICE-ACTION LAYER: preserves existing 17-agent and trade signals.
+    for tf in TIMEFRAMES:
+        pa_result = _ob_rejection_price_action(frames.get(tf, pd.DataFrame()), timeframe=tf)
+        for key, value in pa_result.items():
+            row[f"{tf} {key}"] = value
+    row.update(_combine_price_action_direction(row))
+
     # Causal 5M features are shared by the ML training and inference paths.
     ml_features = _real_ai_feature_frame(frame_5m)
     if not ml_features.empty:
@@ -7864,6 +8074,10 @@ def show_ai_multi_agent_scanner(client=None):
         quick_view = quick_view.sort_values(quick_sort_cols, ascending=[False] * len(quick_sort_cols))
     quick_cols = [c for c in [
         "Symbol", "Universe", "Final Signal", "Early Watch Signal", "Early Watch Only", "Direction Movement",
+        "Price Direction", "Direction Score", "Prediction Status", "Prediction Reason",
+        "5M Bullish OB Zone", "5M Bearish OB Zone", "5M OB Status", "5M Top Rejection", "5M Bottom Rejection",
+        "15M Bullish OB Zone", "15M Bearish OB Zone", "15M OB Status", "15M Top Rejection", "15M Bottom Rejection",
+        "1H Bullish OB Zone", "1H Bearish OB Zone", "1H OB Status", "1H Top Rejection", "1H Bottom Rejection",
         "Primary Direction Confirmation", "Best Stock Score", "Last Price", "Entry Price",
         "Stop Loss", "Big Move V2 Direction", "Big Move V2 Score",
         "Liquidity State", "Upside Sweep", "Downside Sweep",
