@@ -1185,9 +1185,10 @@ def _render_live_dashboard_body():
     if refresh_result.get("error"):
         st.warning(f"Yahoo price update issue: {refresh_result['error']}. Last saved prices are retained and labelled by age.")
 
-    _render_live_stock_boards()
-    _render_pine_15m_liquidity_panel()
-    _render_atr_research_summary()
+    with st.expander("📚 మరిన్ని live boards (Feed, Volume, Liquidity, Pine 15M, ATR)", expanded=False):
+        _render_live_stock_boards()
+        _render_pine_15m_liquidity_panel()
+        _render_atr_research_summary()
     if events.empty:
         cols = st.columns(4)
         for col, label in zip(cols, ("Active Signals", "Fresh Signals", "Breakout Events", "Tracked Stocks")):
@@ -5148,6 +5149,116 @@ def _direction_movement(row):
     return movement
 
 
+
+# =====================================================================
+# NIFTY MARKET DIRECTION GATE — additive report-only filter
+# Uses completed Yahoo ^NSEI candles on 5M / 15M / 1H. It does not alter
+# the underlying 17-agent stock calculations, signal ledger or order flow.
+# =====================================================================
+def _nifty_completed_frame(interval, minutes, period="10d"):
+    """Fetch and clean completed NIFTY index OHLC candles (index volume is optional)."""
+    ticker = "^NSEI"
+    raw = _download_yahoo_batch_cached((ticker,), interval, period)
+    frame = _extract_one_ticker(raw, ticker)
+    frame = _flatten_single_ticker_columns(frame)
+    if frame is None or frame.empty:
+        return pd.DataFrame()
+    if "Time" not in frame.columns:
+        frame["Time"] = frame.index
+    frame["Time"] = pd.to_datetime(frame["Time"], errors="coerce")
+    frame = frame.dropna(subset=["Time"]).copy()
+    if frame.empty or not {"Open", "High", "Low", "Close"}.issubset(frame.columns):
+        return pd.DataFrame()
+    try:
+        if frame["Time"].dt.tz is None:
+            frame["Time"] = frame["Time"].dt.tz_localize(IST, ambiguous="NaT", nonexistent="shift_forward")
+        else:
+            frame["Time"] = frame["Time"].dt.tz_convert(IST)
+    except Exception:
+        return pd.DataFrame()
+    for col in ("Open", "High", "Low", "Close"):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    frame = frame.dropna(subset=["Open", "High", "Low", "Close"])
+    frame = frame[(frame["Open"] > 0) & (frame["High"] > 0) & (frame["Low"] > 0) & (frame["Close"] > 0)]
+    frame = frame[(frame["High"] >= frame[["Open", "Close", "Low"]].max(axis=1)) &
+                  (frame["Low"] <= frame[["Open", "Close", "High"]].min(axis=1))]
+    frame = frame.sort_values("Time").drop_duplicates("Time", keep="last")
+    tod = frame["Time"] - frame["Time"].dt.normalize()
+    end_time = frame["Time"] + pd.to_timedelta(minutes, unit="m")
+    session_ok = (tod >= SESSION_OPEN) & (tod < SESSION_CLOSE) & (end_time <= frame["Time"].dt.normalize() + SESSION_CLOSE)
+    if minutes == 60:
+        session_ok &= tod.ne(pd.Timedelta(hours=15, minutes=15))
+    completed = end_time <= (pd.Timestamp.now(tz=IST) - pd.Timedelta(seconds=5))
+    return frame.loc[session_ok & completed].reset_index(drop=True)
+
+
+def _nifty_market_context():
+    """Return strict multi-timeframe NIFTY direction; fail closed on missing/conflicting data."""
+    intervals = {"5M": ("5m", 5), "15M": ("15m", 15), "1H": ("60m", 60)}
+    details = {}
+    reasons = []
+    for label, (interval, minutes) in intervals.items():
+        try:
+            frame = _nifty_completed_frame(interval, minutes, "10d")
+            if len(frame) < 25:
+                details[label] = "NO DATA"
+                reasons.append(f"{label}: insufficient completed NIFTY candles ({len(frame)}/25)")
+                continue
+            close = frame["Close"].astype(float)
+            ema9 = close.ewm(span=9, adjust=False).mean()
+            ema21 = close.ewm(span=21, adjust=False).mean()
+            if close.iloc[-1] > ema9.iloc[-1] > ema21.iloc[-1] and ema9.iloc[-1] > ema9.iloc[-3]:
+                details[label] = "UP"
+            elif close.iloc[-1] < ema9.iloc[-1] < ema21.iloc[-1] and ema9.iloc[-1] < ema9.iloc[-3]:
+                details[label] = "DOWN"
+            else:
+                details[label] = "SIDEWAYS"
+        except Exception as exc:
+            details[label] = "NO DATA"
+            reasons.append(f"{label}: {str(exc)[:120]}")
+    dirs = [details.get(x, "NO DATA") for x in ("5M", "15M", "1H")]
+    if all(x == "UP" for x in dirs):
+        final = "UP"
+    elif all(x == "DOWN" for x in dirs):
+        final = "DOWN"
+    elif "NO DATA" in dirs:
+        final = "NO DATA"
+        reasons.append("NIFTY filter closed: one or more timeframes unavailable")
+    else:
+        final = "MIXED"
+        reasons.append("NIFTY 5M/15M/1H directions are not fully aligned")
+    return {"5M": details.get("5M", "NO DATA"), "15M": details.get("15M", "NO DATA"),
+            "1H": details.get("1H", "NO DATA"), "Final": final,
+            "Reason": "; ".join(reasons) if reasons else "All three completed timeframes aligned"}
+
+
+def _apply_nifty_market_filter(frame, context):
+    """Keep only confirmed stock BUYs matching NIFTY UP or SELLs matching NIFTY DOWN."""
+    if not isinstance(frame, pd.DataFrame):
+        return pd.DataFrame()
+    out = frame.copy()
+    out["NIFTY 5M Direction"] = context.get("5M", "NO DATA")
+    out["NIFTY 15M Direction"] = context.get("15M", "NO DATA")
+    out["NIFTY 1H Direction"] = context.get("1H", "NO DATA")
+    out["NIFTY Final Trend"] = context.get("Final", "NO DATA")
+    stock_dir = out.get("Direction Movement", pd.Series("MIXED", index=out.index)).fillna("MIXED").astype(str).str.upper()
+    final_sig = out.get("Final Signal", pd.Series("WAIT", index=out.index)).fillna("WAIT").astype(str).str.upper()
+    action_sig = out.get("Action Signal", pd.Series("WAIT", index=out.index)).fillna("WAIT").astype(str).str.upper()
+    quality = out.get("Data Quality", pd.Series("FAIL", index=out.index)).fillna("FAIL").astype(str).str.upper()
+    nifty = str(context.get("Final", "NO DATA")).upper()
+    buy_ok = (nifty == "UP") & stock_dir.eq("UP") & final_sig.eq("BUY") & action_sig.str.startswith("BUY")
+    sell_ok = (nifty == "DOWN") & stock_dir.eq("DOWN") & final_sig.eq("SELL") & action_sig.str.startswith("SELL")
+    out["NIFTY Match Status"] = np.where(buy_ok | sell_ok, "MATCH", "HIDE — NIFTY / STOCK CONFLICT")
+    out["NIFTY Filter Signal"] = np.where(buy_ok, "BUY", np.where(sell_ok, "SELL", "HIDE"))
+    out["NIFTY Filter Reason"] = np.where(
+        quality.ne("PASS"), "HIDE — DATA QUALITY NOT PASS",
+        np.where(nifty not in ("UP", "DOWN"), "HIDE — NIFTY NOT FULLY ALIGNED",
+                 np.where(stock_dir.isin(["UP", "DOWN"]),
+                          np.where(stock_dir.eq(nifty), "MATCHED DIRECTION AND CONFIRMED SIGNAL", "HIDE — STOCK DIRECTION OPPOSES NIFTY"),
+                          "HIDE — STOCK DIRECTION NOT CONFIRMED")))
+    eligible = (buy_ok | sell_ok) & quality.eq("PASS")
+    return out.loc[eligible].copy()
+
 def _expire_stale_scan_jobs(max_age_hours=4):
     """Release jobs from an earlier day or jobs with no progress for more than four hours."""
     now = pd.Timestamp.now(tz=IST)
@@ -7624,6 +7735,96 @@ def _render_gann_rejection_gallery(result):
             st.plotly_chart(fig, use_container_width=True, key=f"gann_chart_{timeframe}_{symbol}")
             st.caption(str(match.get("Gann Rejection Reason", "")))
 
+def _render_focus_reports(result):
+    """Only the reports that matter for intraday decisions, in 4 tabs."""
+    st.subheader("⭐ ముఖ్యమైన REPORTS — FOCUS VIEW")
+    if not isinstance(result, pd.DataFrame) or result.empty:
+        st.info("Scan results లేవు. ముందు RUN FULL BATCH SCAN నొక్కండి.")
+        return
+    d = result.copy()
+
+    def txt(col, default=""):
+        if col in d.columns:
+            return d[col].fillna(default).astype(str).str.strip().str.upper()
+        return pd.Series(default, index=d.index, dtype=str)
+
+    def num(col):
+        if col in d.columns:
+            return pd.to_numeric(d[col], errors="coerce")
+        return pd.Series(np.nan, index=d.index, dtype=float)
+
+    ok = txt("Data Quality", "FAIL").eq("PASS")
+    final = txt("Final Signal", "WAIT")
+    gate = txt("Common Gate Status", "FAIL")
+    early = txt("1H→5M Early Signal", "WAIT")
+    buy_watch = txt("Common Buy Watch", "NO").ne("NO")
+    sell_watch = txt("Common Sell Watch", "NO").ne("NO")
+
+    confirmed = ok & final.isin(["BUY", "SELL"]) & gate.eq("PASS")
+    sweep_wait = ok & early.str.startswith(("EARLY BUY", "EARLY SELL")) & ~confirmed
+    watch = ok & (buy_watch | sell_watch) & ~confirmed
+
+    price = num("Last Price").where(lambda s: s > 0)
+    buy_d = (num("1H Buy-side Liquidity") - price).abs() / price * 100.0
+    sell_d = (price - num("1H Sell-side Liquidity")).abs() / price * 100.0
+    d["Nearest 1H Liq Dist %"] = pd.concat([buy_d, sell_d], axis=1).min(axis=1).round(3)
+    d["Nearest 1H Side"] = np.where(
+        sell_d.isna() | (buy_d.notna() & (buy_d <= sell_d)), "BUY-SIDE", "SELL-SIDE")
+    near = ok & d["Nearest 1H Liq Dist %"].le(LIQ_NEAR_PCT)
+
+    m = st.columns(5)
+    m[0].metric("✅ Confirmed", int(confirmed.sum()))
+    m[1].metric("🎯 Sweep — confirm కోసం", int(sweep_wait.sum()))
+    m[2].metric("👀 Watch", int(watch.sum()))
+    m[3].metric("💧 Near 1H Liquidity", int(near.sum()))
+    m[4].metric("Data PASS", f"{int(ok.sum())}/{len(d)}")
+
+    def show(mask, cols, sort_col=None, ascending=False, empty_msg="ఏమీ లేదు."):
+        view = d.loc[mask]
+        if view.empty:
+            st.info(empty_msg)
+            return
+        if sort_col and sort_col in view.columns:
+            view = view.sort_values(sort_col, ascending=ascending, na_position="last")
+        cols = [c for c in cols if c in view.columns]
+        st.dataframe(view[cols].head(100), hide_index=True, **_stretch())
+
+    t1, t2, t3, t4 = st.tabs(["✅ Confirmed Entries", "🎯 Sweep → Confirm కోసం",
+                              "👀 Watchlist", "💧 Near 1H Liquidity"])
+    with t1:
+        show(confirmed,
+             ["Symbol", "Final Signal", "Entry Price", "Stop Loss", "Target 1", "Target 2",
+              "Target 3", "1H→5M Confirm RVOL", "1H Common Trend", "Market Regime",
+              "1H→5M Confirm Candle Time (IST)", "Best Stock Score"],
+             "Best Stock Score",
+             empty_msg="ఇప్పుడు confirmed BUY/SELL లేదు. WAIT కూడా సరైన ఫలితమే; trade force చేయవద్దు.")
+        st.caption("Final Signal + Common Gate PASS + 1H sweep + next 5M confirm — అన్నీ సరిపోయినవే. Signal age ≤15–20 నిమిషాలు ఉంటేనే చూడండి.")
+    with t2:
+        show(sweep_wait,
+             ["Symbol", "1H→5M Early Signal", "1H→5M Early Signal Time (IST)",
+              "1H→5M Liquidity Setup", "Last Price", "1H→5M Confirm RVOL",
+              "1H Common Trend", "1H→5M Reason"],
+             "1H→5M Early Signal Time (IST)",
+             empty_msg="ఇప్పుడు 1H sweep జరిగి confirm కోసం వేచి ఉన్న stocks లేవు.")
+        st.caption("ఇది ముందస్తు WATCH మాత్రమే. entry కాదు; తదుపరి 5M candle confirm అయ్యే వరకు వేచి చూడండి.")
+    with t3:
+        show(watch,
+             ["Symbol", "Common Buy Watch", "Common Sell Watch", "1H Common Trend",
+              "15M Common Trend", "5M EMA Alignment", "5M RSI 14", "5M RVOL SMA20",
+              "Last Price", "Best Stock Score"],
+             "Best Stock Score",
+             empty_msg="ప్రస్తుతం watch స్థితిలో stocks లేవు.")
+        st.caption("Trend/volume/RSI షరతులు సరిపోయాయి కానీ 5M sweep trigger ఇంకా రాలేదు.")
+    with t4:
+        show(near,
+             ["Symbol", "Last Price", "Nearest 1H Side", "Nearest 1H Liq Dist %",
+              "1H Buy-side Liquidity", "1H Sell-side Liquidity", "1H Common Trend",
+              "5M RVOL SMA20"],
+             "Nearest 1H Liq Dist %", ascending=True,
+             empty_msg=f"1H liquidity level నుంచి ±{LIQ_NEAR_PCT:.1f}% లోపు stocks లేవు.")
+        st.caption("Level దగ్గర ఉండటం entry signal కాదు; sweep + 5M confirmation కావాలి.")
+
+
 def show_ai_multi_agent_scanner(client=None):
     """Streamlit page. client is retained for app.py compatibility."""
     st.title("🚀 NSE AI PRO V18 — LIVE MARKET DASHBOARD + SCANNER")
@@ -8235,548 +8436,578 @@ def show_ai_multi_agent_scanner(client=None):
         except Exception:
             pass
 
-    # SIMPLE MAIN REPORT: compact screen view; the full result DataFrame remains untouched.
-    st.subheader("📊 SIMPLE SCAN REPORT — QUICK VIEW")
-    signal_counts = result.get("Final Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").value_counts()
-    compression_status = result.get(
-        "Early Compression Status", pd.Series("WAIT", index=result.index)
-    ).fillna("WAIT").astype(str).str.upper()
-    impulse_status = result.get(
-        "Impulse Status", pd.Series("WAIT", index=result.index)
-    ).fillna("WAIT").astype(str).str.upper()
-    quick_metrics = st.columns(5)
-    quick_metrics[0].metric("BUY", int(signal_counts.get("BUY", 0)))
-    quick_metrics[1].metric("SELL", int(signal_counts.get("SELL", 0)))
-    quick_metrics[2].metric(
-        "EARLY COMPRESSION",
-        int(compression_status.isin(("PRE-BIG BUY WATCH", "PRE-BIG SELL WATCH")).sum()),
-    )
-    quick_metrics[3].metric(
-        "IMPULSE", int(impulse_status.str.contains("IMPULSE", regex=False).sum())
-    )
-    quick_metrics[4].metric("WAIT", int(signal_counts.get("WAIT", 0)))
-    quick_filter = st.selectbox(
-        "Quick filter", ["ALL", "BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL", "WAIT", "NO DATA"],
-        key="ma_simple_report_filter_v1",
-    )
-    quick_view = result.copy()
-    if quick_filter in ("PRE-BIG BUY", "PRE-BIG SELL"):
-        quick_view = quick_view[quick_view.get("Early Watch Signal", pd.Series("WAIT", index=quick_view.index)).astype(str) == quick_filter]
-    elif quick_filter != "ALL":
-        quick_view = quick_view[quick_view["Final Signal"].astype(str) == quick_filter]
-    quick_sort_cols = [c for c in ("Best Stock Score", "Confirmation Strength %") if c in quick_view.columns]
-    if quick_sort_cols:
-        quick_view = quick_view.sort_values(quick_sort_cols, ascending=[False] * len(quick_sort_cols))
-    quick_cols = [c for c in [
-        "Symbol", "Universe", "Final Signal", "Early Watch Signal", "Early Watch Only", "Direction Movement",
-        "Price Direction", "Direction Score", "Prediction Status", "Prediction Reason",
-        "5M Bullish OB Zone", "5M Bearish OB Zone", "5M OB Status", "5M Top Rejection", "5M Bottom Rejection",
-        "15M Bullish OB Zone", "15M Bearish OB Zone", "15M OB Status", "15M Top Rejection", "15M Bottom Rejection",
-        "1H Bullish OB Zone", "1H Bearish OB Zone", "1H OB Status", "1H Top Rejection", "1H Bottom Rejection",
-        "Primary Direction Confirmation", "Best Stock Score", "Last Price", "Entry Price",
-        "Stop Loss", "Big Move V2 Direction", "Big Move V2 Score",
-        "Liquidity State", "Upside Sweep", "Downside Sweep",
-        "Buy-side Liquidity", "Sell-side Liquidity", "Big Volume Class", "Big Volume Side",
-        "5M RVOL", "15M RVOL", "5M", "15M", "1H",
-        "Common Signal", "Common Gate Status", "1H Common Trend", "15M Common Structure",
-        "15M Common Trend", "5M EMA Alignment", "5M Liquidity Sweep", "5M RSI 14",
-        "5M RVOL SMA20", "Common Gate Reason", "Entry Price", "Stop Loss",
-        "Target 1", "Target 2", "Target 3",
-        "Early Compression Status", "Early Compression Direction", "Early Compression Score",
-        "Early Compression Volume Build", "Impulse Status", "Impulse Direction", "Impulse Score",
-        "Impulse ATR Move", "Impulse RVOL", "Impulse Stage", "Extended Move Warning",
-        "Signal Time (IST)", "Scan Time (IST)", "Best Stock Reason",
-        "Chart Observation", "Obs Bias", "Obs Nearest Gann", "Obs Bull OB", "Obs Bear OB",
-    ] if c in quick_view.columns]
-    st.caption("5M = primary trigger • 15M = direction confirmation • 1H = context. PRE-BIG = early watch, not confirmed. Order-book depth is not included; Yahoo Finance OHLCV is the only market-data source.")
-    _show_blink_score_table(quick_view[quick_cols].head(300), score_col="Best Stock Score", threshold=80)
-
-    # CHART OBSERVATION — dedicated visible panel, independent of Quick filter.
-    st.subheader("📐 CHART OBSERVATION — 15M ORDER BLOCK / LIQUIDITY / GANN")
-    obs_cols = [c for c in [
-        "Symbol", "Last Price", "Chart Observation", "Obs Bias",
-        "Obs Gann Base", "Obs Nearest Gann", "Obs Bull OB", "Obs Bear OB",
-        "15M Buy-side Liquidity", "15M Sell-side Liquidity",
-        "1H Buy-side Liquidity", "1H Sell-side Liquidity",
-    ] if c in result.columns]
-    if obs_cols and not result.empty:
-        obs_view = result[obs_cols].copy()
-        if "Chart Observation" in obs_view.columns:
-            obs_view["Chart Observation"] = obs_view["Chart Observation"].fillna("NO DATA")
-        ready_count = int(
-            result.get("Chart Observation", pd.Series(index=result.index, dtype=object))
-            .fillna("NO DATA").astype(str).ne("NO DATA").sum()
+    focus_tab, all_tab = st.tabs(["⭐ ముఖ్యమైన reports", "📚 అన్ని reports (Advanced)"])
+    with focus_tab:
+        _render_focus_reports(result)
+    with all_tab:
+        # SIMPLE MAIN REPORT: compact screen view; the full result DataFrame remains untouched.
+        st.subheader("📊 SIMPLE SCAN REPORT — QUICK VIEW")
+        signal_counts = result.get("Final Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").value_counts()
+        compression_status = result.get(
+            "Early Compression Status", pd.Series("WAIT", index=result.index)
+        ).fillna("WAIT").astype(str).str.upper()
+        impulse_status = result.get(
+            "Impulse Status", pd.Series("WAIT", index=result.index)
+        ).fillna("WAIT").astype(str).str.upper()
+        quick_metrics = st.columns(5)
+        quick_metrics[0].metric("BUY", int(signal_counts.get("BUY", 0)))
+        quick_metrics[1].metric("SELL", int(signal_counts.get("SELL", 0)))
+        quick_metrics[2].metric(
+            "EARLY COMPRESSION",
+            int(compression_status.isin(("PRE-BIG BUY WATCH", "PRE-BIG SELL WATCH")).sum()),
         )
-        st.caption(
-            f"Observation ready: {ready_count}/{len(result)} symbols • Uses completed 15M candles • "
-            "Informational only; does not modify Final Signal or Action Signal."
+        quick_metrics[3].metric(
+            "IMPULSE", int(impulse_status.str.contains("IMPULSE", regex=False).sum())
         )
-        _show_blink_score_table(obs_view.head(300), score_col="Obs Bias", threshold=999)
-    else:
-        st.info("Chart Observation columns are not present in scan results. Confirm this updated scanner module is the one imported by app.py, then run a fresh scan.")
-
-    _render_strategy_shortlist(result)
-
-    # New additive gallery: all stocks with a current Gann 90°/180° rejection.
-    _render_gann_rejection_gallery(result)
-
-    with st.expander("🔎 ADVANCED REPORTS — LIQUIDITY, SWEEPS, AI, BIG MOVE & AGENT DETAILS", expanded=False):
-        candle_count, scan_count, memory_symbols = _memory_stats()
-        mem_cols = st.columns(3)
-        mem_cols[0].metric("SQLite Candles", f"{candle_count:,}")
-        mem_cols[1].metric("Saved Scan Rows", f"{scan_count:,}")
-        mem_cols[2].metric("Memory Symbols", f"{memory_symbols:,}")
-        st.caption(f"Local SQLite candle database: {MEMORY_DB_PATH.name} • Host persistence depends on the deployment disk • Auto Scan: {'ON' if st.session_state.get('ma_auto_scan', False) else 'OFF'} (weekdays 09:15–15:30 IST)")
-        st.caption(
-            f"Last scan: {info.get('universe', '')} • scanner.py symbols {info.get('source_symbols', '')} "
-            f"• unique Yahoo tickers {info.get('unique_tickers', len(result))} "
-            f"• batches {info.get('batches', '')} • {info.get('completed_at', '')}"
+        quick_metrics[4].metric("WAIT", int(signal_counts.get("WAIT", 0)))
+        quick_filter = st.selectbox(
+            "Quick filter", ["ALL", "BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL", "WAIT", "NO DATA"],
+            key="ma_simple_report_filter_v1",
         )
+        quick_view = result.copy()
+        if quick_filter in ("PRE-BIG BUY", "PRE-BIG SELL"):
+            quick_view = quick_view[quick_view.get("Early Watch Signal", pd.Series("WAIT", index=quick_view.index)).astype(str) == quick_filter]
+        elif quick_filter != "ALL":
+            quick_view = quick_view[quick_view["Final Signal"].astype(str) == quick_filter]
+        quick_sort_cols = [c for c in ("Best Stock Score", "Confirmation Strength %") if c in quick_view.columns]
+        if quick_sort_cols:
+            quick_view = quick_view.sort_values(quick_sort_cols, ascending=[False] * len(quick_sort_cols))
+        quick_cols = [c for c in [
+            "Symbol", "Universe", "Final Signal", "Early Watch Signal", "Early Watch Only", "Direction Movement",
+            "Price Direction", "Direction Score", "Prediction Status", "Prediction Reason",
+            "5M Bullish OB Zone", "5M Bearish OB Zone", "5M OB Status", "5M Top Rejection", "5M Bottom Rejection",
+            "15M Bullish OB Zone", "15M Bearish OB Zone", "15M OB Status", "15M Top Rejection", "15M Bottom Rejection",
+            "1H Bullish OB Zone", "1H Bearish OB Zone", "1H OB Status", "1H Top Rejection", "1H Bottom Rejection",
+            "Primary Direction Confirmation", "Best Stock Score", "Last Price", "Entry Price",
+            "Stop Loss", "Big Move V2 Direction", "Big Move V2 Score",
+            "Liquidity State", "Upside Sweep", "Downside Sweep",
+            "Buy-side Liquidity", "Sell-side Liquidity", "Big Volume Class", "Big Volume Side",
+            "5M RVOL", "15M RVOL", "5M", "15M", "1H",
+            "Common Signal", "Common Gate Status", "1H Common Trend", "15M Common Structure",
+            "15M Common Trend", "5M EMA Alignment", "5M Liquidity Sweep", "5M RSI 14",
+            "5M RVOL SMA20", "Common Gate Reason", "Entry Price", "Stop Loss",
+            "Target 1", "Target 2", "Target 3",
+            "Early Compression Status", "Early Compression Direction", "Early Compression Score",
+            "Early Compression Volume Build", "Impulse Status", "Impulse Direction", "Impulse Score",
+            "Impulse ATR Move", "Impulse RVOL", "Impulse Stage", "Extended Move Warning",
+            "Signal Time (IST)", "Scan Time (IST)", "Best Stock Reason",
+            "Chart Observation", "Obs Bias", "Obs Nearest Gann", "Obs Bull OB", "Obs Bear OB",
+        ] if c in quick_view.columns]
+        st.caption("5M = primary trigger • 15M = direction confirmation • 1H = context. PRE-BIG = early watch, not confirmed. Order-book depth is not included; Yahoo Finance OHLCV is the only market-data source.")
+        _show_blink_score_table(quick_view[quick_cols].head(300), score_col="Best Stock Score", threshold=80)
 
-        st.subheader("🧭 STAGE-2 — COMMON INDICATOR STRICT GATE")
-        common_cols = [
-            "Symbol", "Final Signal", "Common Signal", "Common Gate Status",
-            "1H Common Trend", "15M Common Structure", "15M Common Trend",
-            "5M EMA Alignment", "5M Liquidity Sweep", "5M RSI 14",
-            "5M ATR 14", "5M Volume SMA20", "5M RVOL SMA20",
-            "Entry Price", "Stop Loss", "Target 1", "Target 2", "Target 3",
-            "Common Buy Watch", "Common Sell Watch", "Common Failed Checks",
-            "1H→5M Signal", "1H→5M Confirmation", "1H→5M Reason",
-        ]
-        common_cols = [c for c in common_cols if c in result.columns]
-        common_report = result[common_cols].copy()
-        common_report = common_report.sort_values(
-            [c for c in ("Common Gate Status", "Common Signal", "Best Stock Score") if c in common_report.columns],
-            ascending=[False, True, False][:len([c for c in ("Common Gate Status", "Common Signal", "Best Stock Score") if c in common_report.columns])] if common_report.columns.size else True,
-        ) if not common_report.empty else common_report
-        common_counts = result.get("Common Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").value_counts()
-        common_metrics = st.columns(4)
-        common_metrics[0].metric("Common BUY", int(common_counts.get("BUY", 0)))
-        common_metrics[1].metric("Common SELL", int(common_counts.get("SELL", 0)))
-        common_metrics[2].metric("BUY WATCH", int((result.get("Common Buy Watch", pd.Series(index=result.index, dtype=str)) != "NO").sum()))
-        common_metrics[3].metric("SELL WATCH", int((result.get("Common Sell Watch", pd.Series(index=result.index, dtype=str)) != "NO").sum()))
-        st.caption("Common Engine is an additional strict gate. A confirmed Final BUY/SELL still needs both this gate and the existing 1H liquidity + next completed 5M confirmation. WATCH is provisional, not an entry.")
-        st.dataframe(common_report.head(300), hide_index=True, **_stretch())
-
-        st.subheader("⚡ EARLY DIRECTIONAL PRE-MOVE — UP / DOWN")
-        pre_watch = result[
-            result["Directional Pre-Move"].isin(["UP PRE-MOVE WATCH", "DOWN PRE-MOVE WATCH"])
-            & result["Pre-Move Direction"].isin(["UP", "DOWN"])
-            & (result["Pre-Move 15M Alignment"] != "NOT ALIGNED")
-        ].copy()
-        pre_watch_cols = [
-            "Symbol", "Directional Pre-Move", "Pre-Move Direction",
-            "UP Pre-Move Score", "DOWN Pre-Move Score",
-            "Pre-Move Volume Build %", "Pre-Move Compression",
-            "Pre-Move 15M Alignment", "Market Regime", "Signal Time (IST)",
-            "Last Price", "Pre-Move Reason",
-        ]
-        if not pre_watch.empty:
-            pre_watch = pre_watch.sort_values(
-                ["Pre-Move 15M Alignment", "UP Pre-Move Score", "DOWN Pre-Move Score"],
-                ascending=[True, False, False],
+        # CHART OBSERVATION — dedicated visible panel, independent of Quick filter.
+        st.subheader("📐 CHART OBSERVATION — 15M ORDER BLOCK / LIQUIDITY / GANN")
+        obs_cols = [c for c in [
+            "Symbol", "Last Price", "Chart Observation", "Obs Bias",
+            "Obs Gann Base", "Obs Nearest Gann", "Obs Bull OB", "Obs Bear OB",
+            "15M Buy-side Liquidity", "15M Sell-side Liquidity",
+            "1H Buy-side Liquidity", "1H Sell-side Liquidity",
+        ] if c in result.columns]
+        if obs_cols and not result.empty:
+            obs_view = result[obs_cols].copy()
+            if "Chart Observation" in obs_view.columns:
+                obs_view["Chart Observation"] = obs_view["Chart Observation"].fillna("NO DATA")
+            ready_count = int(
+                result.get("Chart Observation", pd.Series(index=result.index, dtype=object))
+                .fillna("NO DATA").astype(str).ne("NO DATA").sum()
             )
-            st.dataframe(pre_watch[pre_watch_cols], hide_index=True, **_stretch())
+            st.caption(
+                f"Observation ready: {ready_count}/{len(result)} symbols • Uses completed 15M candles • "
+                "Informational only; does not modify Final Signal or Action Signal."
+            )
+            _show_blink_score_table(obs_view.head(300), score_col="Obs Bias", threshold=999)
         else:
-            st.caption("No directional pre-move watch currently meets the setup threshold.")
+            st.info("Chart Observation columns are not present in scan results. Confirm this updated scanner module is the one imported by app.py, then run a fresh scan.")
 
-        with st.container():
-            st.subheader("Data Quality + Market Regime checks")
-            st.write(
-                "Data Quality checks the 5M/15M/1H OHLCV frames, minimum candle count, "
-                "invalid prices/volume, duplicate timestamps and intraday staleness. "
-                "Market Regime is descriptive context only; it does not force BUY/SELL."
+        _render_strategy_shortlist(result)
+
+        # New additive gallery: all stocks with a current Gann 90°/180° rejection.
+        _render_gann_rejection_gallery(result)
+
+        with st.expander("🔎 ADVANCED REPORTS — LIQUIDITY, SWEEPS, AI, BIG MOVE & AGENT DETAILS", expanded=False):
+            candle_count, scan_count, memory_symbols = _memory_stats()
+            mem_cols = st.columns(3)
+            mem_cols[0].metric("SQLite Candles", f"{candle_count:,}")
+            mem_cols[1].metric("Saved Scan Rows", f"{scan_count:,}")
+            mem_cols[2].metric("Memory Symbols", f"{memory_symbols:,}")
+            st.caption(f"Local SQLite candle database: {MEMORY_DB_PATH.name} • Host persistence depends on the deployment disk • Auto Scan: {'ON' if st.session_state.get('ma_auto_scan', False) else 'OFF'} (weekdays 09:15–15:30 IST)")
+            st.caption(
+                f"Last scan: {info.get('universe', '')} • scanner.py symbols {info.get('source_symbols', '')} "
+                f"• unique Yahoo tickers {info.get('unique_tickers', len(result))} "
+                f"• batches {info.get('batches', '')} • {info.get('completed_at', '')}"
             )
-            quality_cols = ["Symbol", "Data Quality", "Data Quality Reason", "Market Regime", "Regime Strength", "Regime ADX", "Regime ATR %", "Regime BB Width %"]
-            st.dataframe(result[quality_cols].head(100), hide_index=True, **_stretch())
 
-        # Restore the previously trained model once per Streamlit session.
-        if not st.session_state.get("ma_real_ai_model"):
-            _persisted = _load_persisted_ai_brain()
-            if _persisted:
-                st.session_state["ma_real_ai_model"] = _persisted
+            st.subheader("🧭 STAGE-2 — COMMON INDICATOR STRICT GATE")
+            common_cols = [
+                "Symbol", "Final Signal", "Common Signal", "Common Gate Status",
+                "1H Common Trend", "15M Common Structure", "15M Common Trend",
+                "5M EMA Alignment", "5M Liquidity Sweep", "5M RSI 14",
+                "5M ATR 14", "5M Volume SMA20", "5M RVOL SMA20",
+                "Entry Price", "Stop Loss", "Target 1", "Target 2", "Target 3",
+                "Common Buy Watch", "Common Sell Watch", "Common Failed Checks",
+                "1H→5M Signal", "1H→5M Confirmation", "1H→5M Reason",
+            ]
+            common_cols = [c for c in common_cols if c in result.columns]
+            common_report = result[common_cols].copy()
+            common_report = common_report.sort_values(
+                [c for c in ("Common Gate Status", "Common Signal", "Best Stock Score") if c in common_report.columns],
+                ascending=[False, True, False][:len([c for c in ("Common Gate Status", "Common Signal", "Best Stock Score") if c in common_report.columns])] if common_report.columns.size else True,
+            ) if not common_report.empty else common_report
+            common_counts = result.get("Common Signal", pd.Series("WAIT", index=result.index)).fillna("WAIT").value_counts()
+            common_metrics = st.columns(4)
+            common_metrics[0].metric("Common BUY", int(common_counts.get("BUY", 0)))
+            common_metrics[1].metric("Common SELL", int(common_counts.get("SELL", 0)))
+            common_metrics[2].metric("BUY WATCH", int((result.get("Common Buy Watch", pd.Series(index=result.index, dtype=str)) != "NO").sum()))
+            common_metrics[3].metric("SELL WATCH", int((result.get("Common Sell Watch", pd.Series(index=result.index, dtype=str)) != "NO").sum()))
+            st.caption("Common Engine is an additional strict gate. A confirmed Final BUY/SELL still needs both this gate and the existing 1H liquidity + next completed 5M confirmation. WATCH is provisional, not an entry.")
+            st.dataframe(common_report.head(300), hide_index=True, **_stretch())
 
-        # Real AI Brain training uses saved, completed 5M candles and chronological holdout.
-        st.subheader("🧠 REAL AI BRAIN — Hybrid ML")
-        ai_col1, ai_col2 = st.columns(2)
-        with ai_col1:
-            train_ai_now = st.button("🧠 TRAIN / REFRESH REAL AI BRAIN", key="ma_train_real_ai")
-        with ai_col2:
+            st.subheader("⚡ EARLY DIRECTIONAL PRE-MOVE — UP / DOWN")
+            pre_watch = result[
+                result["Directional Pre-Move"].isin(["UP PRE-MOVE WATCH", "DOWN PRE-MOVE WATCH"])
+                & result["Pre-Move Direction"].isin(["UP", "DOWN"])
+                & (result["Pre-Move 15M Alignment"] != "NOT ALIGNED")
+            ].copy()
+            pre_watch_cols = [
+                "Symbol", "Directional Pre-Move", "Pre-Move Direction",
+                "UP Pre-Move Score", "DOWN Pre-Move Score",
+                "Pre-Move Volume Build %", "Pre-Move Compression",
+                "Pre-Move 15M Alignment", "Market Regime", "Signal Time (IST)",
+                "Last Price", "Pre-Move Reason",
+            ]
+            if not pre_watch.empty:
+                pre_watch = pre_watch.sort_values(
+                    ["Pre-Move 15M Alignment", "UP Pre-Move Score", "DOWN Pre-Move Score"],
+                    ascending=[True, False, False],
+                )
+                st.dataframe(pre_watch[pre_watch_cols], hide_index=True, **_stretch())
+            else:
+                st.caption("No directional pre-move watch currently meets the setup threshold.")
+
+            with st.container():
+                st.subheader("Data Quality + Market Regime checks")
+                st.write(
+                    "Data Quality checks the 5M/15M/1H OHLCV frames, minimum candle count, "
+                    "invalid prices/volume, duplicate timestamps and intraday staleness. "
+                    "Market Regime is descriptive context only; it does not force BUY/SELL."
+                )
+                quality_cols = ["Symbol", "Data Quality", "Data Quality Reason", "Market Regime", "Regime Strength", "Regime ADX", "Regime ATR %", "Regime BB Width %"]
+                st.dataframe(result[quality_cols].head(100), hide_index=True, **_stretch())
+
+            # Restore the previously trained model once per Streamlit session.
+            if not st.session_state.get("ma_real_ai_model"):
+                _persisted = _load_persisted_ai_brain()
+                if _persisted:
+                    st.session_state["ma_real_ai_model"] = _persisted
+
+            # Real AI Brain training uses saved, completed 5M candles and chronological holdout.
+            st.subheader("🧠 REAL AI BRAIN — Hybrid ML")
+            ai_col1, ai_col2 = st.columns(2)
+            with ai_col1:
+                train_ai_now = st.button("🧠 TRAIN / REFRESH REAL AI BRAIN", key="ma_train_real_ai")
+            with ai_col2:
+                ai_bundle = st.session_state.get("ma_real_ai_model")
+                if ai_bundle:
+                    wf_score = ai_bundle["metrics"].get("walk_forward_balanced_accuracy")
+                    st.metric("AI Walk-Forward Balanced Accuracy", f"{wf_score*100:.1f}%" if wf_score is not None else "NOT AVAILABLE")
+                else:
+                    st.metric("AI Model", "NOT TRAINED")
+            if train_ai_now:
+                with st.spinner("Training ML Brain from saved completed 5M candles..."):
+                    trained_bundle, train_error = _train_real_ai_brain(force=True)
+                if trained_bundle:
+                    st.session_state["ma_real_ai_model"] = trained_bundle
+                    st.session_state["ma_real_ai_train_error"] = None
+                    st.success(
+                        f"AI Brain trained: {trained_bundle['metrics']['samples']:,} samples • "
+                        f"walk-forward balanced accuracy "
+                        f"{trained_bundle['metrics']['walk_forward_balanced_accuracy']*100:.1f}% "
+                        f"({trained_bundle['metrics']['walk_forward_folds']} folds) • trained {trained_bundle['metrics']['trained_at']}"
+                        if trained_bundle['metrics']['walk_forward_balanced_accuracy'] is not None else
+                        f"walk-forward validation unavailable; holdout balanced accuracy {trained_bundle['metrics']['balanced_accuracy']*100:.1f}% • trained {trained_bundle['metrics']['trained_at']}"
+                    )
+                else:
+                    st.session_state["ma_real_ai_train_error"] = train_error
+                    st.error(f"AI retraining failed; the previous model is kept. Reason: {train_error}")
             ai_bundle = st.session_state.get("ma_real_ai_model")
             if ai_bundle:
-                wf_score = ai_bundle["metrics"].get("walk_forward_balanced_accuracy")
-                st.metric("AI Walk-Forward Balanced Accuracy", f"{wf_score*100:.1f}%" if wf_score is not None else "NOT AVAILABLE")
+                wf_value = ai_bundle["metrics"].get("walk_forward_balanced_accuracy")
+                wf_text = f"walk-forward balanced accuracy {wf_value*100:.1f}%" if wf_value is not None else "walk-forward balanced accuracy NOT AVAILABLE"
+                st.caption(
+                    f"Chronological 80/20 holdout + {ai_bundle['metrics'].get('walk_forward_folds', 0)} expanding walk-forward folds • "
+                    f"{ai_bundle['metrics']['train_samples']:,} train / {ai_bundle['metrics']['test_samples']:,} holdout • "
+                    f"holdout balanced accuracy {ai_bundle['metrics']['balanced_accuracy']*100:.1f}% • {wf_text}. "
+                    "Targets: next 3 completed 5M candles within the same session; deadband is max(0.10%, 0.8× ATR% × √3). RF vote fractions are uncalibrated model estimates, not probabilities, true odds or a guaranteed win rate."
+                )
+                ai_apply_sig = (st.session_state.get("ma_scan_job_id"), ai_bundle.get("metrics", {}).get("trained_at"), len(result))
+                if st.session_state.get("ma_ai_apply_sig") != ai_apply_sig:
+                    result = _apply_real_ai_brain(result)
+                    st.session_state["multi_agent_results"] = result
+                    st.session_state["multi_agent_csv"] = result.to_csv(index=False).encode("utf-8-sig")
+                    st.session_state["ma_ai_apply_sig"] = ai_apply_sig
+                else:
+                    result = st.session_state.get("multi_agent_results", result)
+                ai_cols = ["Symbol", "AI Direction", "AI Up Model Estimate %", "AI Down Model Estimate %",
+                           "AI Sideways Model Estimate %", "AI Brain Signal", "Final Signal"]
+                st.dataframe(result[ai_cols].head(30), hide_index=True, **_stretch())
             else:
-                st.metric("AI Model", "NOT TRAINED")
-        if train_ai_now:
-            with st.spinner("Training ML Brain from saved completed 5M candles..."):
-                trained_bundle, train_error = _train_real_ai_brain(force=True)
-            if trained_bundle:
-                st.session_state["ma_real_ai_model"] = trained_bundle
-                st.session_state["ma_real_ai_train_error"] = None
-                st.success(
-                    f"AI Brain trained: {trained_bundle['metrics']['samples']:,} samples • "
-                    f"walk-forward balanced accuracy "
-                    f"{trained_bundle['metrics']['walk_forward_balanced_accuracy']*100:.1f}% "
-                    f"({trained_bundle['metrics']['walk_forward_folds']} folds) • trained {trained_bundle['metrics']['trained_at']}"
-                    if trained_bundle['metrics']['walk_forward_balanced_accuracy'] is not None else
-                    f"walk-forward validation unavailable; holdout balanced accuracy {trained_bundle['metrics']['balanced_accuracy']*100:.1f}% • trained {trained_bundle['metrics']['trained_at']}"
+                # Ensure the report schema is stable even before 500 labelled samples exist.
+                ai_apply_sig = (st.session_state.get("ma_scan_job_id"), "none", len(result))
+                if st.session_state.get("ma_ai_apply_sig") != ai_apply_sig:
+                    result = _apply_real_ai_brain(result)
+                    st.session_state["multi_agent_results"] = result
+                    st.session_state["multi_agent_csv"] = result.to_csv(index=False).encode("utf-8-sig")
+                    st.session_state["ma_ai_apply_sig"] = ai_apply_sig
+                else:
+                    result = st.session_state.get("multi_agent_results", result)
+                st.warning(
+                    "Real AI Brain is not active: " +
+                    str(st.session_state.get("ma_real_ai_train_error") or "training data not available") +
+                    " Collect more completed 5M candle history and press TRAIN / REFRESH."
+                )
+
+            # NIFTY market direction filter: display only confirmed stock signals that
+            # agree with the fully aligned NIFTY 5M + 15M + 1H trend. The unfiltered
+            # scanner result remains in session_state for audit/history/model training.
+            _nifty_sig = str(st.session_state.get("ma_scan_job_id", ""))
+            if st.session_state.get("ma_nifty_context_sig") != _nifty_sig:
+                with st.spinner("Checking NIFTY 5M / 15M / 1H market direction..."):
+                    _nifty_ctx = _nifty_market_context()
+                st.session_state["ma_nifty_market_context"] = _nifty_ctx
+                st.session_state["ma_nifty_context_sig"] = _nifty_sig
+            else:
+                _nifty_ctx = st.session_state.get("ma_nifty_market_context", {"5M":"NO DATA", "15M":"NO DATA", "1H":"NO DATA", "Final":"NO DATA", "Reason":"NIFTY context unavailable"})
+            _nifty_metrics = st.columns(4)
+            _nifty_metrics[0].metric("NIFTY 5M", _nifty_ctx.get("5M", "NO DATA"))
+            _nifty_metrics[1].metric("NIFTY 15M", _nifty_ctx.get("15M", "NO DATA"))
+            _nifty_metrics[2].metric("NIFTY 1H", _nifty_ctx.get("1H", "NO DATA"))
+            _nifty_metrics[3].metric("NIFTY FINAL", _nifty_ctx.get("Final", "NO DATA"))
+            st.caption("NIFTY filter: " + str(_nifty_ctx.get("Reason", "")))
+            _all_scanner_rows = result.copy()
+            result = _apply_nifty_market_filter(_all_scanner_rows, _nifty_ctx)
+            st.session_state["ma_nifty_filtered_count"] = len(result)
+            st.session_state["ma_nifty_source_count"] = len(_all_scanner_rows)
+            # Keep downloadable CSV aligned with the visible BUY/SELL-only report.
+            st.session_state["multi_agent_csv"] = result.to_csv(index=False).encode("utf-8-sig")
+            if result.empty:
+                st.warning("NIFTY filter ప్రకారం ప్రస్తుతం matching confirmed BUY/SELL stocks లేవు. Counter-trend stocks (ఉదా: NIFTY DOWN + TCS UP) report నుంచి hide చేయబడ్డాయి.")
+
+            # AI TOTAL REPORT — top five across all current scanner report layers.
+            st.subheader("🏆 AI TOTAL REPORT — BEST 5 STOCKS")
+            ai_top5_view = _build_ai_total_top5(result, limit=5)
+            if not ai_top5_view.empty:
+                display_cols = [
+                    "AI Total Rank", "Symbol", "AI Total Score /100", "AI Report Direction",
+                    "AI Report Status", "AI Model Status", "AI Direction",
+                    "Best Stock Score", "Confirmation Strength %", "20M Pre-Move Score",
+                    "Direction Score", "Final Signal", "Action Signal", "Common Gate Status",
+                    "1H→5M Confirmation", "Last Price", "Entry Price", "Stop Loss",
+                    "Target 1", "Signal Time (IST)",
+                ]
+                display_cols = [c for c in display_cols if c in ai_top5_view.columns]
+                st.dataframe(ai_top5_view[display_cols], hide_index=True, **_stretch())
+                if not ai_top5_view["AI Model Status"].astype(str).str.upper().eq("TRAINED").all():
+                    st.info(
+                        "REAL AI BRAIN is NOT TRAINED for every row. This Top 5 is a transparent "
+                        "technical multi-agent composite ranking; AI model estimates are not invented. "
+                        "Train the model after enough completed 5M candle history is saved."
+                    )
+                st.caption(
+                    "AI Total Score /100 is a ranking score, not a probability or guaranteed return. "
+                    "This report is read-only and does not modify Final Signal, Action Signal, entry or stop."
                 )
             else:
-                st.session_state["ma_real_ai_train_error"] = train_error
-                st.error(f"AI retraining failed; the previous model is kept. Reason: {train_error}")
-        ai_bundle = st.session_state.get("ma_real_ai_model")
-        if ai_bundle:
-            wf_value = ai_bundle["metrics"].get("walk_forward_balanced_accuracy")
-            wf_text = f"walk-forward balanced accuracy {wf_value*100:.1f}%" if wf_value is not None else "walk-forward balanced accuracy NOT AVAILABLE"
-            st.caption(
-                f"Chronological 80/20 holdout + {ai_bundle['metrics'].get('walk_forward_folds', 0)} expanding walk-forward folds • "
-                f"{ai_bundle['metrics']['train_samples']:,} train / {ai_bundle['metrics']['test_samples']:,} holdout • "
-                f"holdout balanced accuracy {ai_bundle['metrics']['balanced_accuracy']*100:.1f}% • {wf_text}. "
-                "Targets: next 3 completed 5M candles within the same session; deadband is max(0.10%, 0.8× ATR% × √3). RF vote fractions are uncalibrated model estimates, not probabilities, true odds or a guaranteed win rate."
-            )
-            ai_apply_sig = (st.session_state.get("ma_scan_job_id"), ai_bundle.get("metrics", {}).get("trained_at"), len(result))
-            if st.session_state.get("ma_ai_apply_sig") != ai_apply_sig:
-                result = _apply_real_ai_brain(result)
-                st.session_state["multi_agent_results"] = result
-                st.session_state["multi_agent_csv"] = result.to_csv(index=False).encode("utf-8-sig")
-                st.session_state["ma_ai_apply_sig"] = ai_apply_sig
-            else:
-                result = st.session_state.get("multi_agent_results", result)
-            ai_cols = ["Symbol", "AI Direction", "AI Up Model Estimate %", "AI Down Model Estimate %",
-                       "AI Sideways Model Estimate %", "AI Brain Signal", "Final Signal"]
-            st.dataframe(result[ai_cols].head(30), hide_index=True, **_stretch())
-        else:
-            # Ensure the report schema is stable even before 500 labelled samples exist.
-            ai_apply_sig = (st.session_state.get("ma_scan_job_id"), "none", len(result))
-            if st.session_state.get("ma_ai_apply_sig") != ai_apply_sig:
-                result = _apply_real_ai_brain(result)
-                st.session_state["multi_agent_results"] = result
-                st.session_state["multi_agent_csv"] = result.to_csv(index=False).encode("utf-8-sig")
-                st.session_state["ma_ai_apply_sig"] = ai_apply_sig
-            else:
-                result = st.session_state.get("multi_agent_results", result)
-            st.warning(
-                "Real AI Brain is not active: " +
-                str(st.session_state.get("ma_real_ai_train_error") or "training data not available") +
-                " Collect more completed 5M candle history and press TRAIN / REFRESH."
-            )
+                st.info("Valid scanner rows లేవు. Scan complete అయ్యాక AI Total Best 5 report కనిపిస్తుంది.")
 
-        # AI TOTAL REPORT — top five across all current scanner report layers.
-        st.subheader("🏆 AI TOTAL REPORT — BEST 5 STOCKS")
-        ai_top5_view = _build_ai_total_top5(result, limit=5)
-        if not ai_top5_view.empty:
-            display_cols = [
-                "AI Total Rank", "Symbol", "AI Total Score /100", "AI Report Direction",
-                "AI Report Status", "AI Model Status", "AI Direction",
-                "Best Stock Score", "Confirmation Strength %", "20M Pre-Move Score",
-                "Direction Score", "Final Signal", "Action Signal", "Common Gate Status",
-                "1H→5M Confirmation", "Last Price", "Entry Price", "Stop Loss",
-                "Target 1", "Signal Time (IST)",
-            ]
-            display_cols = [c for c in display_cols if c in ai_top5_view.columns]
-            st.dataframe(ai_top5_view[display_cols], hide_index=True, **_stretch())
-            if not ai_top5_view["AI Model Status"].astype(str).str.upper().eq("TRAINED").all():
-                st.info(
-                    "REAL AI BRAIN is NOT TRAINED for every row. This Top 5 is a transparent "
-                    "technical multi-agent composite ranking; AI model estimates are not invented. "
-                    "Train the model after enough completed 5M candle history is saved."
-                )
-            st.caption(
-                "AI Total Score /100 is a ranking score, not a probability or guaranteed return. "
-                "This report is read-only and does not modify Final Signal, Action Signal, entry or stop."
-            )
-        else:
-            st.info("Valid scanner rows లేవు. Scan complete అయ్యాక AI Total Best 5 report కనిపిస్తుంది.")
+            # The worker captures each healthy batch. Only run a final capture on the
+            # scan-completion turn; widget reruns must not rebuild event ledgers.
+            try:
+                if run_scan_now and not restored_from_db:
+                    _capture_job = _scan_job_get(st.session_state.get("ma_scan_job_id"))
+                    _capture_reference = (
+                        _as_ist_timestamp(_capture_job.get("updated_at"))
+                        if _capture_job else pd.Timestamp.now(tz=IST)
+                    )
+                    _cap = _capture_all_dashboard_events(result, reference_time=_capture_reference)
+                    _n = lambda k: _cap.get(k) if isinstance(_cap.get(k), int) else 0
+                    new_events, new_liquidity_events, new_volume_events = _n('signals'), _n('liquidity_sweeps'), _n('big_volume')
+                    if new_events:
+                        st.caption(f"Live Dashboard: {new_events} new signal event(s) saved to SQLite.")
+                    if new_liquidity_events:
+                        st.caption(f"Live Dashboard: {new_liquidity_events} new liquidity/sweep event(s) saved to SQLite.")
+                    if new_volume_events:
+                        st.caption(f"Live Dashboard: {new_volume_events} new high-volume event(s) saved to SQLite.")
+            except Exception as event_exc:
+                st.warning(f"Live signal event save issue: {event_exc}")
 
-        # The worker captures each healthy batch. Only run a final capture on the
-        # scan-completion turn; widget reruns must not rebuild event ledgers.
-        try:
-            if run_scan_now and not restored_from_db:
-                _capture_job = _scan_job_get(st.session_state.get("ma_scan_job_id"))
-                _capture_reference = (
-                    _as_ist_timestamp(_capture_job.get("updated_at"))
-                    if _capture_job else pd.Timestamp.now(tz=IST)
-                )
-                _cap = _capture_all_dashboard_events(result, reference_time=_capture_reference)
-                _n = lambda k: _cap.get(k) if isinstance(_cap.get(k), int) else 0
-                new_events, new_liquidity_events, new_volume_events = _n('signals'), _n('liquidity_sweeps'), _n('big_volume')
-                if new_events:
-                    st.caption(f"Live Dashboard: {new_events} new signal event(s) saved to SQLite.")
-                if new_liquidity_events:
-                    st.caption(f"Live Dashboard: {new_liquidity_events} new liquidity/sweep event(s) saved to SQLite.")
-                if new_volume_events:
-                    st.caption(f"Live Dashboard: {new_volume_events} new high-volume event(s) saved to SQLite.")
-        except Exception as event_exc:
-            st.warning(f"Live signal event save issue: {event_exc}")
-
-        # Additive early signal report; does not alter existing BUY/SELL or Action Signal fields.
-        st.subheader("⚡ EARLY SIGNAL DECISION — BEFORE MOVE + FALSE-SIGNAL FILTER")
-        early_decision_cols = [c for c in [
-            "Symbol", "Last Price", "Early Signal", "Early Direction", "Early Evidence Score",
-            "Early Confirmation", "Early Signal Time (IST)", "20M Status", "20M Direction",
-            "20M Pre-Move Score", "Directional Pre-Move", "Pre-Move Direction",
-            "Pre-Move 15M Alignment", "5M", "15M", "1H", "Market Regime", "Early Signal Reason",
-        ] if c in result.columns]
-        early_decision_view = result[result["Early Signal"].astype(str).str.startswith((
-            "EARLY WATCH", "BREAKOUT CONFIRMED", "WAIT — 1M/5M CONFLICT",
-            "WAIT — 15M NOT ALIGNED", "WAIT — 1H CONFLICT"
-        ))].copy()
-        if not early_decision_view.empty:
-            early_decision_view = early_decision_view.sort_values(
-                ["Early Evidence Score", "20M Pre-Move Score"], ascending=[False, False]
-            )
-            st.dataframe(early_decision_view[early_decision_cols].head(200), hide_index=True, height=360, **_stretch())
-        else:
-            st.info("ప్రస్తుతం 1M/5M ముందస్తు setup + 15M దిశ సరిపోలిన signal లేదు. WAIT అనేది కూడా valid result.")
-        st.caption("Early Evidence Score is a screening score, not a probability. 1M/5M signals are WATCH only until confirmation; breakout needs retest/continuation checks. Legacy Final Signal and Action Signal remain unchanged.")
-
-        big_move_tab, liquidity_tab = st.tabs(["🚀 BIG MOVE STOCKS", "💧 LIQUIDITY SIGNALS"])
-
-        with big_move_tab:
-            st.subheader("🚀 BIG MOVE STOCKS — PRE-BIG / BREAKOUT / FALSE BREAKOUT")
-            advanced_cols = [c for c in [
-                "Symbol", "Last Price", "Advanced Big Move", "Big Move Direction", "Big Move Score",
-                "False Breakout Risk", "Breakout Retest Status", "5M Retest Check", "15M Trend Check",
-                "Momentum Continuation", "Big Move Range High", "Big Move Range Low",
-                "Big Move RVOL", "Big Move Reason", "Entry Price", "Stop Loss", "Target Price",
-                "AMD Stage", "AMD Signal", "AMD Base High", "AMD Base Low", "AMD RVOL", "AMD Reason",
+            # Additive early signal report; does not alter existing BUY/SELL or Action Signal fields.
+            st.subheader("⚡ EARLY SIGNAL DECISION — BEFORE MOVE + FALSE-SIGNAL FILTER")
+            early_decision_cols = [c for c in [
+                "Symbol", "Last Price", "Early Signal", "Early Direction", "Early Evidence Score",
+                "Early Confirmation", "Early Signal Time (IST)", "20M Status", "20M Direction",
+                "20M Pre-Move Score", "Directional Pre-Move", "Pre-Move Direction",
+                "Pre-Move 15M Alignment", "5M", "15M", "1H", "Market Regime", "Early Signal Reason",
             ] if c in result.columns]
-            big_move_statuses = [
-                "PRE-BIG WATCH", "BREAKOUT DETECTED", "BREAKDOWN DETECTED", "RETEST WAITING",
-                "BUY CONFIRMED", "SELL CONFIRMED", "RETEST HELD — 15M WAIT",
-                "RETEST REJECTED — 15M WAIT", "FALSE BREAKOUT RISK", "WAIT — SESSION WARM-UP",
-            ]
-            big_move_mask = result.get("Advanced Big Move", pd.Series(index=result.index, dtype=str)).isin(big_move_statuses)
-            amd_mask = result.get("AMD Stage", pd.Series("NO AMD SETUP", index=result.index)).astype(str).ne("NO AMD SETUP")
-            advanced_view = result.loc[big_move_mask | amd_mask].copy()
-            if not advanced_view.empty:
-                advanced_view = advanced_view.sort_values("Big Move Score", ascending=False)
-                st.dataframe(advanced_view[advanced_cols], hide_index=True, height=440, **_stretch())
+            early_decision_view = result[result["Early Signal"].astype(str).str.startswith((
+                "EARLY WATCH", "BREAKOUT CONFIRMED", "WAIT — 1M/5M CONFLICT",
+                "WAIT — 15M NOT ALIGNED", "WAIT — 1H CONFLICT"
+            ))].copy()
+            if not early_decision_view.empty:
+                early_decision_view = early_decision_view.sort_values(
+                    ["Early Evidence Score", "20M Pre-Move Score"], ascending=[False, False]
+                )
+                st.dataframe(early_decision_view[early_decision_cols].head(200), hide_index=True, height=360, **_stretch())
             else:
-                st.info("No advanced Big Move setup currently meets the screening conditions. WAIT is valid; no signal is forced.")
-            st.caption("Big Move Score is a rule-based screening score, not a probability or guaranteed return. AMD Stage is a rule-based OHLCV approximation, not proof of institutional orders. Validate entries with historical trade backtesting.")
+                st.info("ప్రస్తుతం 1M/5M ముందస్తు setup + 15M దిశ సరిపోలిన signal లేదు. WAIT అనేది కూడా valid result.")
+            st.caption("Early Evidence Score is a screening score, not a probability. 1M/5M signals are WATCH only until confirmation; breakout needs retest/continuation checks. Legacy Final Signal and Action Signal remain unchanged.")
 
-        with liquidity_tab:
-            st.subheader("💧 BUY / SELL LIQUIDITY + SWEEP SIGNALS")
-            liquidity_time_cols = [
-                "Symbol", "Last Price", "Buy-side Liquidity", "Buy-side Liquidity Time (IST)",
-                "Sell-side Liquidity", "Sell-side Liquidity Time (IST)",
-                "Upside Sweep", "Upside Sweep Time (IST)",
-                "Downside Sweep", "Downside Sweep Time (IST)", "Liquidity Sweep Detail",
-                "5M Buy-side Liquidity", "5M Buy-side Liquidity Time (IST)",
-                "5M Sell-side Liquidity", "5M Sell-side Liquidity Time (IST)",
-                "5M Upside Sweep", "5M Upside Sweep Time (IST)",
-                "5M Downside Sweep", "5M Downside Sweep Time (IST)",
-                "15M Buy-side Liquidity", "15M Buy-side Liquidity Time (IST)",
-                "15M Sell-side Liquidity", "15M Sell-side Liquidity Time (IST)",
-                "15M Upside Sweep", "15M Upside Sweep Time (IST)",
-                "15M Downside Sweep", "15M Downside Sweep Time (IST)",
-                "1H Buy-side Liquidity", "1H Buy-side Liquidity Time (IST)",
-                "1H Sell-side Liquidity", "1H Sell-side Liquidity Time (IST)",
-                "1H Upside Sweep", "1H Upside Sweep Time (IST)",
-                "1H Downside Sweep", "1H Downside Sweep Time (IST)",
+            big_move_tab, liquidity_tab = st.tabs(["🚀 BIG MOVE STOCKS", "💧 LIQUIDITY SIGNALS"])
+
+            with big_move_tab:
+                st.subheader("🚀 BIG MOVE STOCKS — PRE-BIG / BREAKOUT / FALSE BREAKOUT")
+                advanced_cols = [c for c in [
+                    "Symbol", "Last Price", "Advanced Big Move", "Big Move Direction", "Big Move Score",
+                    "False Breakout Risk", "Breakout Retest Status", "5M Retest Check", "15M Trend Check",
+                    "Momentum Continuation", "Big Move Range High", "Big Move Range Low",
+                    "Big Move RVOL", "Big Move Reason", "Entry Price", "Stop Loss", "Target Price",
+                    "AMD Stage", "AMD Signal", "AMD Base High", "AMD Base Low", "AMD RVOL", "AMD Reason",
+                ] if c in result.columns]
+                big_move_statuses = [
+                    "PRE-BIG WATCH", "BREAKOUT DETECTED", "BREAKDOWN DETECTED", "RETEST WAITING",
+                    "BUY CONFIRMED", "SELL CONFIRMED", "RETEST HELD — 15M WAIT",
+                    "RETEST REJECTED — 15M WAIT", "FALSE BREAKOUT RISK", "WAIT — SESSION WARM-UP",
+                ]
+                big_move_mask = result.get("Advanced Big Move", pd.Series(index=result.index, dtype=str)).isin(big_move_statuses)
+                amd_mask = result.get("AMD Stage", pd.Series("NO AMD SETUP", index=result.index)).astype(str).ne("NO AMD SETUP")
+                advanced_view = result.loc[big_move_mask | amd_mask].copy()
+                if not advanced_view.empty:
+                    advanced_view = advanced_view.sort_values("Big Move Score", ascending=False)
+                    st.dataframe(advanced_view[advanced_cols], hide_index=True, height=440, **_stretch())
+                else:
+                    st.info("No advanced Big Move setup currently meets the screening conditions. WAIT is valid; no signal is forced.")
+                st.caption("Big Move Score is a rule-based screening score, not a probability or guaranteed return. AMD Stage is a rule-based OHLCV approximation, not proof of institutional orders. Validate entries with historical trade backtesting.")
+
+            with liquidity_tab:
+                st.subheader("💧 BUY / SELL LIQUIDITY + SWEEP SIGNALS")
+                liquidity_time_cols = [
+                    "Symbol", "Last Price", "Buy-side Liquidity", "Buy-side Liquidity Time (IST)",
+                    "Sell-side Liquidity", "Sell-side Liquidity Time (IST)",
+                    "Upside Sweep", "Upside Sweep Time (IST)",
+                    "Downside Sweep", "Downside Sweep Time (IST)", "Liquidity Sweep Detail",
+                    "5M Buy-side Liquidity", "5M Buy-side Liquidity Time (IST)",
+                    "5M Sell-side Liquidity", "5M Sell-side Liquidity Time (IST)",
+                    "5M Upside Sweep", "5M Upside Sweep Time (IST)",
+                    "5M Downside Sweep", "5M Downside Sweep Time (IST)",
+                    "15M Buy-side Liquidity", "15M Buy-side Liquidity Time (IST)",
+                    "15M Sell-side Liquidity", "15M Sell-side Liquidity Time (IST)",
+                    "15M Upside Sweep", "15M Upside Sweep Time (IST)",
+                    "15M Downside Sweep", "15M Downside Sweep Time (IST)",
+                    "1H Buy-side Liquidity", "1H Buy-side Liquidity Time (IST)",
+                    "1H Sell-side Liquidity", "1H Sell-side Liquidity Time (IST)",
+                    "1H Upside Sweep", "1H Upside Sweep Time (IST)",
+                    "1H Downside Sweep", "1H Downside Sweep Time (IST)",
+                    "1H→5M Liquidity Setup", "1H→5M Early Signal", "1H→5M Early Signal Time (IST)",
+                    "1H→5M Early Sweep Side", "1H→5M Signal", "1H→5M Confirmation",
+                    "1H→5M Buy-side Level", "1H→5M Sell-side Level",
+                    "1H→5M Buy-side Level Time (IST)", "1H→5M Sell-side Level Time (IST)",
+                    "1H→5M Liquidity Level Time (IST)",
+                    "1H→5M Sweep Candle Time (IST)", "1H→5M Confirm Candle Time (IST)",
+                    "1H→5M Liquidity Strength Score", "1H→5M Liquidity Strength Grade",
+                    "1H→5M Near Touch Count", "1H→5M Small Near Count", "1H→5M Large Near Count",
+                    "1H→5M Reversal ATR Distance", "1H→5M Reversal Speed Grade",
+                    "1H→5M Confirm RVOL", "1H→5M Confirm Open", "1H→5M Confirm High",
+                    "1H→5M Confirm Low", "1H→5M Confirm Close", "1H→5M Reason",
+                ]
+                liquidity_time_cols = [c for c in liquidity_time_cols if c in result.columns]
+                has_level = pd.Series(False, index=result.index)
+                for col in ("Buy-side Liquidity", "Sell-side Liquidity", "5M Buy-side Liquidity",
+                            "5M Sell-side Liquidity", "15M Buy-side Liquidity", "15M Sell-side Liquidity",
+                            "1H Buy-side Liquidity", "1H Sell-side Liquidity"):
+                    if col in result.columns:
+                        has_level |= pd.to_numeric(result[col], errors="coerce").notna()
+                has_sweep = (
+                    result.get("Upside Sweep", pd.Series("NO", index=result.index)).eq("YES")
+                    | result.get("Downside Sweep", pd.Series("NO", index=result.index)).eq("YES")
+                    | result.get("15M Upside Sweep", pd.Series("NO", index=result.index)).eq("YES")
+                    | result.get("15M Downside Sweep", pd.Series("NO", index=result.index)).eq("YES")
+                    | result.get("5M Upside Sweep", pd.Series("NO", index=result.index)).eq("YES")
+                    | result.get("5M Downside Sweep", pd.Series("NO", index=result.index)).eq("YES")
+                    | result.get("1H Upside Sweep", pd.Series("NO", index=result.index)).eq("YES")
+                    | result.get("1H Downside Sweep", pd.Series("NO", index=result.index)).eq("YES")
+                )
+                liquidity_panel = result.loc[has_level | has_sweep, liquidity_time_cols].copy()
+                if not liquidity_panel.empty:
+                    st.dataframe(liquidity_panel, hide_index=True, height=440, **_stretch())
+                else:
+                    st.info("ప్రస్తుతం completed candles ఆధారంగా confirmed liquidity levels / sweep signals లేవు. Signal లేనప్పుడు కల్పిత data చూపించము.")
+                st.caption("1H swing highs/lows define liquidity. EARLY signal time = exact completed 5M sweep candle close (IST); next 5M candle confirmation time is shown separately. Early sweep is a watch alert, not a guaranteed entry.")
+
+            # 18th Agent report: rank only qualified, actionable stocks.
+            st.subheader("🏆 BEST PERFORMANCE STOCKS — 18th Ranking Analyst")
+            min_best_score = st.selectbox(
+                "Minimum Best Stock Score", [75, 80, 85, 90], index=0, key="ma_best_min_score"
+            )
+            best_cols = [
+                "Symbol", "NIFTY Final Trend", "NIFTY Match Status", "NIFTY Filter Signal", "Best Stock Side", "Final Signal", "Action Signal", "Breakout Signal", "Best Stock Score",
+                "Best Stock Grade", "Entry Price", "Stop Loss", "Last Price",
+                "Signal Time (IST)", "5M", "15M", "1H",
+                "Best Stock Reason",
+            ]
+            best = result[
+                (result["Best Stock Filter"] == "PASS")
+                & (result["Best Stock Score"] >= int(min_best_score))
+            ].copy()
+            if not best.empty:
+                best = best.sort_values(
+                    ["Best Stock Score", "Confirmation Strength %"], ascending=[False, False]
+                ).head(10)
+                _show_blink_score_table(best[best_cols], score_col="Best Stock Score", threshold=80)
+                st.caption(f"Showing top {len(best)} qualified stocks. Score threshold: {min_best_score}/100.")
+            else:
+                st.info(
+                    f"No stock passed {min_best_score}/100 with aligned 5M, 15M and 1H signals. "
+                    "The analyst will not force a BUY/SELL recommendation."
+                )
+
+            # Data coverage is shown separately from the final signal count.
+            coverage_cols = st.columns(5)
+            coverage_cols[0].metric("Rows attempted", len(result))
+            for col, tf in zip(coverage_cols[1:4], ("5M", "15M", "1H")):
+                col.metric(f"{tf} valid data", int((result[f"{tf} Candles"] >= 30).sum()))
+            coverage_cols[4].metric("20M data", int((result["20M Status"] != "NO DATA").sum()))
+
+            counts = result["Final Signal"].value_counts()
+            watch_counts = result.get("Early Watch Signal", pd.Series("WAIT", index=result.index)).value_counts()
+            metric_cols = st.columns(6)
+            metric_cols[0].metric("CONFIRMED BUY", int(counts.get("BUY", 0)))
+            metric_cols[1].metric("CONFIRMED SELL", int(counts.get("SELL", 0)))
+            metric_cols[2].metric("PRE-BIG BUY WATCH", int(watch_counts.get("PRE-BIG BUY", 0)))
+            metric_cols[3].metric("PRE-BIG SELL WATCH", int(watch_counts.get("PRE-BIG SELL", 0)))
+            metric_cols[4].metric("WAIT", int(counts.get("WAIT", 0)))
+            metric_cols[5].metric("NO DATA", int(counts.get("NO DATA", 0)))
+
+            filter_col1, filter_col2 = st.columns(2)
+            with filter_col1:
+                signal_filter = st.selectbox(
+                    "Show technical signals", ["ALL", "BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL", "WAIT", "NO DATA"],
+                    key="ma_filter",
+                )
+            with filter_col2:
+                early_filter = st.selectbox(
+                    "20M Early Movement / Liquidity",
+                    [
+                        "ALL", "WATCH", "CONFIRMED BREAKOUT", "WAIT", "NO DATA",
+                        "BUY LIQUIDITY", "SELL LIQUIDITY", "SWEEP UP", "SWEEP DOWN",
+                        "BREAKOUT", "BREAKDOWN", "ACTION BUY", "ACTION SELL",
+                    ],
+                    key="ma_early_filter",
+                )
+            if signal_filter in ("PRE-BIG BUY", "PRE-BIG SELL"):
+                view = result[result.get("Early Watch Signal", pd.Series("WAIT", index=result.index)) == signal_filter]
+            else:
+                view = result if signal_filter == "ALL" else result[result["Final Signal"] == signal_filter]
+
+            # Liquidity filters use the completed 15M candle as the common reference.
+            # Buy-side liquidity is above prior highs; sell-side liquidity is below prior lows.
+            # Sweep UP means buy-side liquidity was taken and price closed back below.
+            # Sweep DOWN means sell-side liquidity was taken and price closed back above.
+            if early_filter in ("WATCH", "CONFIRMED BREAKOUT", "WAIT", "NO DATA"):
+                view = view[view["20M Status"] == early_filter]
+            elif early_filter == "BUY LIQUIDITY":
+                view = view[view["15M Buy-side Liquidity"].notna()]
+            elif early_filter == "SELL LIQUIDITY":
+                view = view[view["15M Sell-side Liquidity"].notna()]
+            elif early_filter == "SWEEP UP":
+                view = view[view["15M Upside Sweep"] == "YES"]
+            elif early_filter == "SWEEP DOWN":
+                view = view[view["15M Downside Sweep"] == "YES"]
+            elif early_filter in ("BREAKOUT", "BREAKDOWN"):
+                view = view[view["Breakout Signal"] == early_filter]
+            elif early_filter == "ACTION BUY":
+                view = view[view["Action Signal"].astype(str).str.upper().str.startswith("BUY")]
+            elif early_filter == "ACTION SELL":
+                view = view[view["Action Signal"].astype(str).str.upper().str.startswith("SELL")]
+
+            view = view.sort_values(["20M Pre-Move Score", "Confirmation Strength %"], ascending=[False, False])
+            summary_cols = [
+                "Symbol", "NIFTY Final Trend", "NIFTY 5M Direction", "NIFTY 15M Direction", "NIFTY 1H Direction", "NIFTY Match Status", "NIFTY Filter Signal", "Final Signal", "Early Watch Signal", "Early Watch Only", "Action Signal", "Breakout Signal", "Multi-TF Breakout", "5M Breakout", "15M Breakout", "1H Breakout", "Breakout Retest", "Breakout Level", "Breakdown Level", "Breakout Reason", "Equal High Liquidity", "Equal Low Liquidity", "Direction Movement", "Signal Time (IST)",
+                "5M Candle Close (IST)", "15M Candle Close (IST)", "1H Candle Close (IST)",
+                "Entry Price", "Stop Loss", "15M ATR", "5M ATR 14",
+                "5M ATR Stop Alternative (Research)", "5M ATR Stop Distance % (Research)",
+                "15M ATR Stop Distance % (Active)",
+                "Confirmation Strength %", "Consensus Score",
+                "Buy-side Liquidity", "Buy-side Liquidity Time (IST)", "Sell-side Liquidity", "Sell-side Liquidity Time (IST)", "Upside Sweep", "Upside Sweep Time (IST)", "Downside Sweep", "Downside Sweep Time (IST)", "Liquidity Sweep Detail",
+                "5M Buy-side Liquidity", "5M Buy-side Liquidity Time (IST)", "5M Sell-side Liquidity", "5M Sell-side Liquidity Time (IST)", "5M Upside Sweep", "5M Upside Sweep Time (IST)", "5M Downside Sweep", "5M Downside Sweep Time (IST)",
+                "15M Buy-side Liquidity", "15M Buy-side Liquidity Time (IST)", "15M Sell-side Liquidity", "15M Sell-side Liquidity Time (IST)", "15M Upside Sweep", "15M Upside Sweep Time (IST)", "15M Downside Sweep", "15M Downside Sweep Time (IST)",
+                "1H Buy-side Liquidity", "1H Buy-side Liquidity Time (IST)", "1H Sell-side Liquidity", "1H Sell-side Liquidity Time (IST)", "1H Upside Sweep", "1H Upside Sweep Time (IST)", "1H Downside Sweep", "1H Downside Sweep Time (IST)",
                 "1H→5M Liquidity Setup", "1H→5M Early Signal", "1H→5M Early Signal Time (IST)",
                 "1H→5M Early Sweep Side", "1H→5M Signal", "1H→5M Confirmation",
+                "1H→5M Liquidity Strength Grade", "1H→5M Reversal Speed Grade",
                 "1H→5M Buy-side Level", "1H→5M Sell-side Level",
                 "1H→5M Buy-side Level Time (IST)", "1H→5M Sell-side Level Time (IST)",
                 "1H→5M Liquidity Level Time (IST)",
                 "1H→5M Sweep Candle Time (IST)", "1H→5M Confirm Candle Time (IST)",
-                "1H→5M Liquidity Strength Score", "1H→5M Liquidity Strength Grade",
-                "1H→5M Near Touch Count", "1H→5M Small Near Count", "1H→5M Large Near Count",
-                "1H→5M Reversal ATR Distance", "1H→5M Reversal Speed Grade",
                 "1H→5M Confirm RVOL", "1H→5M Confirm Open", "1H→5M Confirm High",
                 "1H→5M Confirm Low", "1H→5M Confirm Close", "1H→5M Reason",
+                "AI Direction", "AI Up Model Estimate %", "AI Down Model Estimate %",
+                "AI Sideways Model Estimate %", "AI Brain Signal", "AI Model Status",
+                "Advanced Big Move", "Big Move Direction", "Big Move Score", "False Breakout Risk",
+                "Early Compression Status", "Early Compression Direction", "Early Compression Score",
+                "Early Compression %", "Early Compression Volume Build", "Early Compression Signal Time (IST)",
+                "Early Compression Reason", "Impulse Status", "Impulse Direction", "Impulse Score",
+                "Impulse ATR Move", "Impulse Efficiency", "Impulse RVOL", "Impulse Stage", "Impulse Base Break",
+                "Impulse Signal Time (IST)", "Impulse Reason", "Extended Move Warning", "Extended Move Reason",
+                "Breakout Retest Status", "5M Retest Check", "15M Trend Check", "Momentum Continuation", "Big Move Range High",
+                "Big Move Range Low", "Big Move RVOL", "Big Move Reason",
+                "AMD Stage", "AMD Signal", "AMD Base High", "AMD Base Low", "AMD RVOL", "AMD Reason", "Target Price",
+                "18th Agent", "Best Stock Score", "Best Stock Side", "Best Stock Grade",
+                "Best Stock Filter", "Best Stock Reason",
+                "Early Signal", "Early Direction", "Early Evidence Score", "Early Confirmation",
+                "Early Signal Time (IST)", "1M Candle Close (IST)", "Early Signal Reason",
+                "20M Status", "20M Direction", "20M Pre-Move Score", "20M Range High", "20M Range Low",
+                "20M Range %", "20M RVOL", "20M Pressure %", "20M Last Close", "20M Reason",
+                "5M", "15M", "1H", "5M Score", "15M Score", "1H Score",
+                "5M Candles", "15M Candles", "1H Candles", "Last Price", "15M RSI",
+                "News Agent", "News Score", "News Reason", "Errors",
             ]
-            liquidity_time_cols = [c for c in liquidity_time_cols if c in result.columns]
-            has_level = pd.Series(False, index=result.index)
-            for col in ("Buy-side Liquidity", "Sell-side Liquidity", "5M Buy-side Liquidity",
-                        "5M Sell-side Liquidity", "15M Buy-side Liquidity", "15M Sell-side Liquidity",
-                        "1H Buy-side Liquidity", "1H Sell-side Liquidity"):
-                if col in result.columns:
-                    has_level |= pd.to_numeric(result[col], errors="coerce").notna()
-            has_sweep = (
-                result.get("Upside Sweep", pd.Series("NO", index=result.index)).eq("YES")
-                | result.get("Downside Sweep", pd.Series("NO", index=result.index)).eq("YES")
-                | result.get("15M Upside Sweep", pd.Series("NO", index=result.index)).eq("YES")
-                | result.get("15M Downside Sweep", pd.Series("NO", index=result.index)).eq("YES")
-                | result.get("5M Upside Sweep", pd.Series("NO", index=result.index)).eq("YES")
-                | result.get("5M Downside Sweep", pd.Series("NO", index=result.index)).eq("YES")
-                | result.get("1H Upside Sweep", pd.Series("NO", index=result.index)).eq("YES")
-                | result.get("1H Downside Sweep", pd.Series("NO", index=result.index)).eq("YES")
-            )
-            liquidity_panel = result.loc[has_level | has_sweep, liquidity_time_cols].copy()
-            if not liquidity_panel.empty:
-                st.dataframe(liquidity_panel, hide_index=True, height=440, **_stretch())
+            st.subheader("🚀 EARLY BIG MOVE CATCHER — 5M Compression + Volume Build-up")
+            st.caption(f"{int(result.get('Symbol', pd.Series(dtype=str)).nunique()):,} unique scanned symbols: 13 completed 5M candles today (12-bar base + 1 completed trigger candle), rising volume and directional bias; breakout is confirmed only after a completed candle closes beyond the range with strong body and RVOL.")
+            prebig_view = result[result["PRE-BIG Status"].isin([
+                "PRE-BIG BULLISH WATCH", "PRE-BIG BEARISH WATCH",
+                "BULLISH BREAKOUT CONFIRMED", "BEARISH BREAKDOWN CONFIRMED",
+            ])].copy()
+            if not prebig_view.empty:
+                prebig_view = prebig_view.sort_values(["PRE-BIG Score", "PRE-BIG RVOL"], ascending=[False, False])
+                prebig_cols = ["Symbol", "PRE-BIG Status", "PRE-BIG Direction", "PRE-BIG Score",
+                               "PRE-BIG Candles", "PRE-BIG Range High", "PRE-BIG Range Low",
+                               "PRE-BIG Range Width %", "PRE-BIG Volume Build %", "PRE-BIG RVOL",
+                               "PRE-BIG Trigger", "Last Price", "5M", "15M", "1H", "PRE-BIG Reason"]
+                _show_blink_score_table(prebig_view[prebig_cols], score_col="PRE-BIG Score", threshold=80)
             else:
-                st.info("ప్రస్తుతం completed candles ఆధారంగా confirmed liquidity levels / sweep signals లేవు. Signal లేనప్పుడు కల్పిత data చూపించము.")
-            st.caption("1H swing highs/lows define liquidity. EARLY signal time = exact completed 5M sweep candle close (IST); next 5M candle confirmation time is shown separately. Early sweep is a watch alert, not a guaranteed entry.")
+                st.info("No 5M PRE-BIG setup currently meets the compression + volume + direction rules. This is preferable to forcing a signal.")
 
-        # 18th Agent report: rank only qualified, actionable stocks.
-        st.subheader("🏆 BEST PERFORMANCE STOCKS — 18th Ranking Analyst")
-        min_best_score = st.selectbox(
-            "Minimum Best Stock Score", [75, 80, 85, 90], index=0, key="ma_best_min_score"
-        )
-        best_cols = [
-            "Symbol", "Best Stock Side", "Final Signal", "Action Signal", "Breakout Signal", "Best Stock Score",
-            "Best Stock Grade", "Entry Price", "Stop Loss", "Last Price",
-            "Signal Time (IST)", "5M", "15M", "1H",
-            "Best Stock Reason",
-        ]
-        best = result[
-            (result["Best Stock Filter"] == "PASS")
-            & (result["Best Stock Score"] >= int(min_best_score))
-        ].copy()
-        if not best.empty:
-            best = best.sort_values(
-                ["Best Stock Score", "Confirmation Strength %"], ascending=[False, False]
-            ).head(10)
-            _show_blink_score_table(best[best_cols], score_col="Best Stock Score", threshold=80)
-            st.caption(f"Showing top {len(best)} qualified stocks. Score threshold: {min_best_score}/100.")
-        else:
-            st.info(
-                f"No stock passed {min_best_score}/100 with aligned 5M, 15M and 1H signals. "
-                "The analyst will not force a BUY/SELL recommendation."
-            )
+            st.subheader("🐢 SLOW PRICE + INCREASING VOLUME STOCKS")
+            slow_view = result[result["Slow Volume Status"].isin([
+                "SLOW PRICE + VOLUME WATCH", "UP CONFIRMED", "DOWN CONFIRMED"
+            ])].copy()
+            if not slow_view.empty:
+                slow_view = slow_view.sort_values(["Slow Volume Status", "Slow Volume Build %"], ascending=[True, False])
+                slow_cols = ["Symbol", "Slow Volume Status", "Slow Volume Direction",
+                             "Slow Volume Build %", "Slow Volume RVOL", "Slow Price Range %",
+                             "Slow Volume Signal Time (IST)", "Last Price", "15M", "Slow Volume Reason"]
+                slow_cols = [c for c in slow_cols if c in slow_view.columns]
+                st.dataframe(slow_view[slow_cols].head(200), hide_index=True, **_stretch())
+            else:
+                st.info("ప్రస్తుతం price compression + increasing volume ఉన్న qualifying stocks లేవు.")
+            st.caption("WATCH అంటే direction నిర్ధారణ కాలేదు. UP/DOWN CONFIRMED కోసం completed 5M breakout, strong candle/RVOL మరియు 15M trend alignment అవసరం.")
 
-        # Data coverage is shown separately from the final signal count.
-        coverage_cols = st.columns(5)
-        coverage_cols[0].metric("Rows attempted", len(result))
-        for col, tf in zip(coverage_cols[1:4], ("5M", "15M", "1H")):
-            col.metric(f"{tf} valid data", int((result[f"{tf} Candles"] >= 30).sum()))
-        coverage_cols[4].metric("20M data", int((result["20M Status"] != "NO DATA").sum()))
+            summary_cols = [c for c in summary_cols if c in view.columns]
+            st.caption(f"Showing top 300 of {len(view):,} rows in the main table. Full results remain available in CSV/Excel.")
+            _show_blink_score_table(view[summary_cols].head(300), score_col="Best Stock Score", threshold=80)
 
-        counts = result["Final Signal"].value_counts()
-        watch_counts = result.get("Early Watch Signal", pd.Series("WAIT", index=result.index)).value_counts()
-        metric_cols = st.columns(6)
-        metric_cols[0].metric("CONFIRMED BUY", int(counts.get("BUY", 0)))
-        metric_cols[1].metric("CONFIRMED SELL", int(counts.get("SELL", 0)))
-        metric_cols[2].metric("PRE-BIG BUY WATCH", int(watch_counts.get("PRE-BIG BUY", 0)))
-        metric_cols[3].metric("PRE-BIG SELL WATCH", int(watch_counts.get("PRE-BIG SELL", 0)))
-        metric_cols[4].metric("WAIT", int(counts.get("WAIT", 0)))
-        metric_cols[5].metric("NO DATA", int(counts.get("NO DATA", 0)))
-
-        filter_col1, filter_col2 = st.columns(2)
-        with filter_col1:
-            signal_filter = st.selectbox(
-                "Show technical signals", ["ALL", "BUY", "SELL", "PRE-BIG BUY", "PRE-BIG SELL", "WAIT", "NO DATA"],
-                key="ma_filter",
-            )
-        with filter_col2:
-            early_filter = st.selectbox(
-                "20M Early Movement / Liquidity",
-                [
-                    "ALL", "WATCH", "CONFIRMED BREAKOUT", "WAIT", "NO DATA",
-                    "BUY LIQUIDITY", "SELL LIQUIDITY", "SWEEP UP", "SWEEP DOWN",
-                    "BREAKOUT", "BREAKDOWN", "ACTION BUY", "ACTION SELL",
-                ],
-                key="ma_early_filter",
-            )
-        if signal_filter in ("PRE-BIG BUY", "PRE-BIG SELL"):
-            view = result[result.get("Early Watch Signal", pd.Series("WAIT", index=result.index)) == signal_filter]
-        else:
-            view = result if signal_filter == "ALL" else result[result["Final Signal"] == signal_filter]
-
-        # Liquidity filters use the completed 15M candle as the common reference.
-        # Buy-side liquidity is above prior highs; sell-side liquidity is below prior lows.
-        # Sweep UP means buy-side liquidity was taken and price closed back below.
-        # Sweep DOWN means sell-side liquidity was taken and price closed back above.
-        if early_filter in ("WATCH", "CONFIRMED BREAKOUT", "WAIT", "NO DATA"):
-            view = view[view["20M Status"] == early_filter]
-        elif early_filter == "BUY LIQUIDITY":
-            view = view[view["15M Buy-side Liquidity"].notna()]
-        elif early_filter == "SELL LIQUIDITY":
-            view = view[view["15M Sell-side Liquidity"].notna()]
-        elif early_filter == "SWEEP UP":
-            view = view[view["15M Upside Sweep"] == "YES"]
-        elif early_filter == "SWEEP DOWN":
-            view = view[view["15M Downside Sweep"] == "YES"]
-        elif early_filter in ("BREAKOUT", "BREAKDOWN"):
-            view = view[view["Breakout Signal"] == early_filter]
-        elif early_filter == "ACTION BUY":
-            view = view[view["Action Signal"].astype(str).str.upper().str.startswith("BUY")]
-        elif early_filter == "ACTION SELL":
-            view = view[view["Action Signal"].astype(str).str.upper().str.startswith("SELL")]
-
-        view = view.sort_values(["20M Pre-Move Score", "Confirmation Strength %"], ascending=[False, False])
-        summary_cols = [
-            "Symbol", "Final Signal", "Early Watch Signal", "Early Watch Only", "Action Signal", "Breakout Signal", "Multi-TF Breakout", "5M Breakout", "15M Breakout", "1H Breakout", "Breakout Retest", "Breakout Level", "Breakdown Level", "Breakout Reason", "Equal High Liquidity", "Equal Low Liquidity", "Direction Movement", "Signal Time (IST)",
-            "5M Candle Close (IST)", "15M Candle Close (IST)", "1H Candle Close (IST)",
-            "Entry Price", "Stop Loss", "15M ATR", "5M ATR 14",
-            "5M ATR Stop Alternative (Research)", "5M ATR Stop Distance % (Research)",
-            "15M ATR Stop Distance % (Active)",
-            "Confirmation Strength %", "Consensus Score",
-            "Buy-side Liquidity", "Buy-side Liquidity Time (IST)", "Sell-side Liquidity", "Sell-side Liquidity Time (IST)", "Upside Sweep", "Upside Sweep Time (IST)", "Downside Sweep", "Downside Sweep Time (IST)", "Liquidity Sweep Detail",
-            "5M Buy-side Liquidity", "5M Buy-side Liquidity Time (IST)", "5M Sell-side Liquidity", "5M Sell-side Liquidity Time (IST)", "5M Upside Sweep", "5M Upside Sweep Time (IST)", "5M Downside Sweep", "5M Downside Sweep Time (IST)",
-            "15M Buy-side Liquidity", "15M Buy-side Liquidity Time (IST)", "15M Sell-side Liquidity", "15M Sell-side Liquidity Time (IST)", "15M Upside Sweep", "15M Upside Sweep Time (IST)", "15M Downside Sweep", "15M Downside Sweep Time (IST)",
-            "1H Buy-side Liquidity", "1H Buy-side Liquidity Time (IST)", "1H Sell-side Liquidity", "1H Sell-side Liquidity Time (IST)", "1H Upside Sweep", "1H Upside Sweep Time (IST)", "1H Downside Sweep", "1H Downside Sweep Time (IST)",
-            "1H→5M Liquidity Setup", "1H→5M Early Signal", "1H→5M Early Signal Time (IST)",
-            "1H→5M Early Sweep Side", "1H→5M Signal", "1H→5M Confirmation",
-            "1H→5M Liquidity Strength Grade", "1H→5M Reversal Speed Grade",
-            "1H→5M Buy-side Level", "1H→5M Sell-side Level",
-            "1H→5M Buy-side Level Time (IST)", "1H→5M Sell-side Level Time (IST)",
-            "1H→5M Liquidity Level Time (IST)",
-            "1H→5M Sweep Candle Time (IST)", "1H→5M Confirm Candle Time (IST)",
-            "1H→5M Confirm RVOL", "1H→5M Confirm Open", "1H→5M Confirm High",
-            "1H→5M Confirm Low", "1H→5M Confirm Close", "1H→5M Reason",
-            "AI Direction", "AI Up Model Estimate %", "AI Down Model Estimate %",
-            "AI Sideways Model Estimate %", "AI Brain Signal", "AI Model Status",
-            "Advanced Big Move", "Big Move Direction", "Big Move Score", "False Breakout Risk",
-            "Early Compression Status", "Early Compression Direction", "Early Compression Score",
-            "Early Compression %", "Early Compression Volume Build", "Early Compression Signal Time (IST)",
-            "Early Compression Reason", "Impulse Status", "Impulse Direction", "Impulse Score",
-            "Impulse ATR Move", "Impulse Efficiency", "Impulse RVOL", "Impulse Stage", "Impulse Base Break",
-            "Impulse Signal Time (IST)", "Impulse Reason", "Extended Move Warning", "Extended Move Reason",
-            "Breakout Retest Status", "5M Retest Check", "15M Trend Check", "Momentum Continuation", "Big Move Range High",
-            "Big Move Range Low", "Big Move RVOL", "Big Move Reason",
-            "AMD Stage", "AMD Signal", "AMD Base High", "AMD Base Low", "AMD RVOL", "AMD Reason", "Target Price",
-            "18th Agent", "Best Stock Score", "Best Stock Side", "Best Stock Grade",
-            "Best Stock Filter", "Best Stock Reason",
-            "Early Signal", "Early Direction", "Early Evidence Score", "Early Confirmation",
-            "Early Signal Time (IST)", "1M Candle Close (IST)", "Early Signal Reason",
-            "20M Status", "20M Direction", "20M Pre-Move Score", "20M Range High", "20M Range Low",
-            "20M Range %", "20M RVOL", "20M Pressure %", "20M Last Close", "20M Reason",
-            "5M", "15M", "1H", "5M Score", "15M Score", "1H Score",
-            "5M Candles", "15M Candles", "1H Candles", "Last Price", "15M RSI",
-            "News Agent", "News Score", "News Reason", "Errors",
-        ]
-        st.subheader("🚀 EARLY BIG MOVE CATCHER — 5M Compression + Volume Build-up")
-        st.caption(f"{int(result.get('Symbol', pd.Series(dtype=str)).nunique()):,} unique scanned symbols: 13 completed 5M candles today (12-bar base + 1 completed trigger candle), rising volume and directional bias; breakout is confirmed only after a completed candle closes beyond the range with strong body and RVOL.")
-        prebig_view = result[result["PRE-BIG Status"].isin([
-            "PRE-BIG BULLISH WATCH", "PRE-BIG BEARISH WATCH",
-            "BULLISH BREAKOUT CONFIRMED", "BEARISH BREAKDOWN CONFIRMED",
-        ])].copy()
-        if not prebig_view.empty:
-            prebig_view = prebig_view.sort_values(["PRE-BIG Score", "PRE-BIG RVOL"], ascending=[False, False])
-            prebig_cols = ["Symbol", "PRE-BIG Status", "PRE-BIG Direction", "PRE-BIG Score",
-                           "PRE-BIG Candles", "PRE-BIG Range High", "PRE-BIG Range Low",
-                           "PRE-BIG Range Width %", "PRE-BIG Volume Build %", "PRE-BIG RVOL",
-                           "PRE-BIG Trigger", "Last Price", "5M", "15M", "1H", "PRE-BIG Reason"]
-            _show_blink_score_table(prebig_view[prebig_cols], score_col="PRE-BIG Score", threshold=80)
-        else:
-            st.info("No 5M PRE-BIG setup currently meets the compression + volume + direction rules. This is preferable to forcing a signal.")
-
-        st.subheader("🐢 SLOW PRICE + INCREASING VOLUME STOCKS")
-        slow_view = result[result["Slow Volume Status"].isin([
-            "SLOW PRICE + VOLUME WATCH", "UP CONFIRMED", "DOWN CONFIRMED"
-        ])].copy()
-        if not slow_view.empty:
-            slow_view = slow_view.sort_values(["Slow Volume Status", "Slow Volume Build %"], ascending=[True, False])
-            slow_cols = ["Symbol", "Slow Volume Status", "Slow Volume Direction",
-                         "Slow Volume Build %", "Slow Volume RVOL", "Slow Price Range %",
-                         "Slow Volume Signal Time (IST)", "Last Price", "15M", "Slow Volume Reason"]
-            slow_cols = [c for c in slow_cols if c in slow_view.columns]
-            st.dataframe(slow_view[slow_cols].head(200), hide_index=True, **_stretch())
-        else:
-            st.info("ప్రస్తుతం price compression + increasing volume ఉన్న qualifying stocks లేవు.")
-        st.caption("WATCH అంటే direction నిర్ధారణ కాలేదు. UP/DOWN CONFIRMED కోసం completed 5M breakout, strong candle/RVOL మరియు 15M trend alignment అవసరం.")
-
-        summary_cols = [c for c in summary_cols if c in view.columns]
-        st.caption(f"Showing top 300 of {len(view):,} rows in the main table. Full results remain available in CSV/Excel.")
-        _show_blink_score_table(view[summary_cols].head(300), score_col="Best Stock Score", threshold=80)
-
-        st.caption("CSV/Excel include all 51 timeframe-agent outputs, the Real AI Brain fields and the 18th Best Stock Analyst report and each agent reason. 5M PRE-BIG fields are calculated in the core scan; 20M early-movement fields need the optional 1M scan.")
-        st.caption("Signal Time = latest completed 15M candle close (IST). Entry = 5M confirmation close. Active Stop Loss remains 1.5 × 15M ATR. The 5M ATR stop is displayed as a research-only alternative; it does not change live stop/target or event-ledger calculations.")
+            st.caption("CSV/Excel include all 51 timeframe-agent outputs, the Real AI Brain fields and the 18th Best Stock Analyst report and each agent reason. 5M PRE-BIG fields are calculated in the core scan; 20M early-movement fields need the optional 1M scan.")
+            st.caption("Signal Time = latest completed 15M candle close (IST). Entry = 5M confirmation close. Active Stop Loss remains 1.5 × 15M ATR. The 5M ATR stop is displayed as a research-only alternative; it does not change live stop/target or event-ledger calculations.")
 
     file_stamp = info.get("file_stamp", datetime.now(IST).strftime("%Y%m%d_%H%M%S"))
     if st.session_state.get("multi_agent_csv"):
