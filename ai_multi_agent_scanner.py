@@ -6546,6 +6546,21 @@ def _extra_formulas(frame_5m, row=None):
 # Old bug: any 15M breakout flag threw away even valid BUY/SELL signals,
 # and pure breakouts could never be saved.
 # ---------------------------------------------------------------------
+def _nifty_trend_for_ledger():
+    """Return a thread-safe cached NIFTY trend for signal-ledger snapshots."""
+    key = ("nifty_trend_ledger",)
+    cached = _ttl_cache_get(key, 120)
+    if cached is not None:
+        return cached
+    try:
+        trend = str(_nifty_market_context().get("Final", "NO DATA") or "NO DATA")
+    except Exception:
+        trend = "NO DATA"
+    if trend != "NO DATA":
+        _ttl_cache_set(key, trend)
+    return trend
+
+
 def _capture_signal_events(result, reference_time=None):
     if not isinstance(result, pd.DataFrame) or result.empty:
         return 0
@@ -6553,6 +6568,8 @@ def _capture_signal_events(result, reference_time=None):
     actionable = {"BUY", "SELL"}
     rows = []
     early_watch_rows = []
+    # Compute once per capture call; safe for the background scan worker.
+    nifty_trend = _nifty_trend_for_ledger()
     for _, row in result.iterrows():
         if str(row.get("Data Quality", "PASS")).strip().upper() != "PASS":
             continue
@@ -6619,14 +6636,7 @@ def _capture_signal_events(result, reference_time=None):
         yahoo_symbol = str(row.get("Yahoo Symbol", "") or "").strip()
         ctext = candle_time.isoformat(timespec="seconds")
         # Patch A: snapshot the exact context used to judge this signal.
-        # Keep these values on the event row; later market changes must not rewrite them.
-        try:
-            nifty_context = st.session_state.get("ma_nifty_market_context") or {}
-            if not isinstance(nifty_context, dict):
-                nifty_context = {}
-            nifty_trend = str(nifty_context.get("Final", "NO DATA") or "NO DATA")
-        except Exception:
-            nifty_trend = "NO DATA"
+        # NIFTY trend comes from a thread-safe cached calculation, not session_state.
         ctx = (
             str(row.get("Market Regime", "") or ""),
             _safe_num(row.get("1H→5M Confirm RVOL"), None),
