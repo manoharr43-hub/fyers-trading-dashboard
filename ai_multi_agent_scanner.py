@@ -205,9 +205,15 @@ def _memory_connect():
                     )""")
                     # Safe additive migration: old SQLite databases keep all existing rows.
                     signal_columns = {r[1] for r in conn.execute("PRAGMA table_info(signal_events)").fetchall()}
-                    for col_name, col_type in (("stop_price", "REAL"), ("target_price", "REAL"),
-                                               ("outcome", "TEXT DEFAULT 'PENDING'"),
-                                               ("outcome_time_ist", "TEXT"), ("risk_reward", "REAL DEFAULT 1.5")):
+                    for col_name, col_type in (
+                        ("stop_price", "REAL"), ("target_price", "REAL"),
+                        ("outcome", "TEXT DEFAULT 'PENDING'"),
+                        ("outcome_time_ist", "TEXT"), ("risk_reward", "REAL DEFAULT 1.5"),
+                        # Patch A: preserve the market conditions that existed at signal time.
+                        ("regime", "TEXT"), ("rvol_at_signal", "REAL"),
+                        ("nifty_trend", "TEXT"), ("liq_strength", "TEXT"),
+                        ("signal_hour", "INTEGER"), ("htf_trend", "TEXT"),
+                    ):
                         if col_name not in signal_columns:
                             conn.execute(f"ALTER TABLE signal_events ADD COLUMN {col_name} {col_type}")
                     conn.execute("""CREATE TABLE IF NOT EXISTS signal_price_snapshots (
@@ -6612,8 +6618,25 @@ def _capture_signal_events(result, reference_time=None):
         stop, target = _risk_levels_for_event(row, direction, price)
         yahoo_symbol = str(row.get("Yahoo Symbol", "") or "").strip()
         ctext = candle_time.isoformat(timespec="seconds")
+        # Patch A: snapshot the exact context used to judge this signal.
+        # Keep these values on the event row; later market changes must not rewrite them.
+        try:
+            nifty_context = st.session_state.get("ma_nifty_market_context") or {}
+            if not isinstance(nifty_context, dict):
+                nifty_context = {}
+            nifty_trend = str(nifty_context.get("Final", "NO DATA") or "NO DATA")
+        except Exception:
+            nifty_trend = "NO DATA"
+        ctx = (
+            str(row.get("Market Regime", "") or ""),
+            _safe_num(row.get("1H→5M Confirm RVOL"), None),
+            nifty_trend,
+            str(row.get("1H→5M Liquidity Strength Grade", "") or ""),
+            int(candle_time.hour),
+            str(row.get("1H Common Trend", "") or ""),
+        )
         rows.append((f"{symbol}|{signal_type}|{ctext}", symbol, yahoo_symbol, signal_type, direction,
-                     float(price), ctext, now_text, now_text, stop, target))
+                     float(price), ctext, now_text, now_text, stop, target, *ctx))
     if not rows and not early_watch_rows:
         return 0
     with _memory_connect() as conn:
@@ -6623,8 +6646,9 @@ def _capture_signal_events(result, reference_time=None):
             conn.executemany("""INSERT OR IGNORE INTO signal_events
             (event_key,symbol,yahoo_symbol,signal_type,direction,signal_price,
              signal_time_ist,created_at_ist,current_price_time_ist,stop_price,target_price,
+             regime,rvol_at_signal,nifty_trend,liq_strength,signal_hour,htf_trend,
              risk_reward,data_status,status,outcome)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,1.5,'WAITING','ACTIVE','PENDING')""", rows)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1.5,'WAITING','ACTIVE','PENDING')""", rows)
         if rows:
             # Research outcomes are recorded only for actual Final BUY/SELL ledger events.
             # Same entry and target are used for both stop variants to isolate stop distance.
